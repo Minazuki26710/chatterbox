@@ -28,10 +28,25 @@ class Msg:
     voices: list[str] = field(default_factory=list)
     # 合并转发的 id。展开成功后清空，正文变成 [转发 N 条] + 逐条内容。
     forwards: list[str] = field(default_factory=list)
+    # ── v0.20 场景层：消息元信息（M0）──
+    # 平台消息 id（NapCat 的 message_id），引用配对靠它
+    msg_id: str = ""
+    # 这条消息 @ 了谁：[(uid, name)]，全部保留（含 bot / all），渲染时不能只留第一个
+    at_list: list[tuple[str, str]] = field(default_factory=list)
+    # 引用的目标：消息 id；拿不到 id 但确认引用的是 bot 时记 "bot"
+    reply_to: str = ""
+    # ── v0.24.8 被叫识别 ──
+    # 这条消息是否真的 @ 了 bot（看 At 组件；AstrBot 会把「引用 bot」也算进
+    # is_at_or_wake_command，所以不能拿唤醒标记当 @ 用）
+    at_bot: bool = False
+    # 这条消息是否引用了 bot 的消息（看 Reply.sender_id == bot 的 QQ）
+    reply_bot: bool = False
+    # 发送者是不是 bot 自己（bot 发言由 on_llm_response 写入，不走 Capture）
+    is_bot: bool = False
 
 
 class CtxBuffer:
-    def __init__(self, maxlen_per_group: int = 120):
+    def __init__(self, maxlen_per_group: int = 150):
         self._buf: dict[str, deque[Msg]] = {}
         self._maxlen = max(10, int(maxlen_per_group))
         self._seq = 0
@@ -49,28 +64,61 @@ class CtxBuffer:
         images: list[str] | None = None,
         voices: list[str] | None = None,
         forwards: list[str] | None = None,
+        msg_id: str = "",
+        at_list: list[tuple[str, str]] | None = None,
+        reply_to: str = "",
+        at_bot: bool = False,
+        reply_bot: bool = False,
+        is_bot: bool = False,
     ) -> Msg:
         self._seq += 1
         msg = Msg(
-            self._seq,
-            role,
-            name,
-            uid,
-            text,
-            ts or time.time(),
-            flag,
-            list(images or []),
-            list(voices or []),
-            list(forwards or []),
+            seq=self._seq,
+            role=role,
+            name=name,
+            uid=uid,
+            text=text,
+            ts=ts or time.time(),
+            flag=flag,
+            images=list(images or []),
+            voices=list(voices or []),
+            forwards=list(forwards or []),
+            msg_id=str(msg_id or ""),
+            at_list=list(at_list or []),
+            reply_to=str(reply_to or ""),
+            at_bot=bool(at_bot),
+            reply_bot=bool(reply_bot),
+            is_bot=bool(is_bot),
         )
         self._buf.setdefault(gid, deque(maxlen=self._maxlen)).append(msg)
         return msg
 
-    def recent(self, gid: str, limit: int) -> list[Msg]:
+    def recent(self, gid: str, limit: int, *, upto_seq: int | None = None) -> list[Msg]:
+        """取最近 limit 条；给了 upto_seq 就只取到那条为止。
+
+        触发请求期间群里还会来新消息，如果直接取"最新"，场景里会混进
+        触发之后的内容（T8）。调用方在触发时记下当前消息的 seq 即可截断。
+        """
         buf = self._buf.get(gid)
         if not buf:
             return []
-        return list(buf)[-max(1, int(limit)) :]
+        items = list(buf)
+        if upto_seq is not None:
+            items = [m for m in items if m.seq <= int(upto_seq)]
+        return items[-max(1, int(limit)) :]
+
+    def find(self, gid: str, msg_id: str) -> Msg | None:
+        """按平台消息 id 找缓冲里的消息（引用配对用），返回最新的那条。"""
+        ident = str(msg_id or "").strip()
+        if not ident:
+            return None
+        buf = self._buf.get(gid)
+        if not buf:
+            return None
+        for m in reversed(buf):
+            if m.msg_id and m.msg_id == ident:
+                return m
+        return None
 
     def after(self, gid: str, seq: int) -> list[Msg]:
         """取水位线之后的新消息（不含 bot 自己发的）。"""
@@ -168,7 +216,10 @@ def render_split(
         return "", ""
 
     def line(m: Msg) -> str:
-        who = "我" if m.role == "assistant" else f"{m.name}({m.uid})"
+        # v0.23.2：bot 自己的历史发言保留（模型需要知道「我刚说过什么」，避免复读），
+        # 但必须显式标成「自己说过」——只写「我/9分钟前」时，7B 会读成
+        # 「刚刚还在说话」并据此连续 SKIP（known-issues #1）。
+        who = "我[自己说过]" if m.role == "assistant" else f"{m.name}({m.uid})"
         tag = f"[{m.flag}]" if m.flag else ""
         text = (m.text or "").replace("\n", " ").strip()
         return f"{who}/{human_time(m.ts, now)}{tag}: {text[:200]}"

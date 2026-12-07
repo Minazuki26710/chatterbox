@@ -1,8 +1,8 @@
 # 话匣子插件 · 逻辑设计
 
-> 状态：历史设计稿（2026-11-08 起），部分内容与当前实现不同；配置与行为以 `_conf_schema.json`、README 和代码为准。
+> 状态：历史设计稿（2026-11-08 起），部分内容与当前实现不同；配置与行为以 `_conf_schema.json`、README 和代码为准。§12 的实现结构已按 `v0.24.11` 的实际文件同步，其余章节保留设计初稿原貌。
 > 命名：`astrbot_plugin_chatterbox`，显示名「话匣子」（2026-11-09 由 `humanlike_chat` 更名，避免与其他插件重名）
-> 最后更新：2026-11-08
+> 最后更新：2026-12-07（v0.24.11 同步）
 
 ---
 
@@ -343,89 +343,161 @@ gate_allow(g):
 ### 12.1 目录
 
 ```
-astrbot_plugin_chatterbox/
+astrbot_plugin_chatterbox/          # 仓库根即插件目录
 ├── metadata.yaml
 ├── _conf_schema.json
 ├── main.py                # 入口：装配组件、注册钩子、启停 tick loop
 ├── core/
-│   ├── config.py          # 配置读取 + 默认值 + 类型兜底
-│   ├── store.py           # 每群状态持久化（state.json，1s 节流写盘）
-│   ├── presence.py        # 状态机：dive / active / probing 转移与到期判定
-│   ├── gate.py            # 发言闸门 + 每小时计数
-│   ├── ctx.py             # 上下文构建（文本 / 图片 / 语音 / 转发）
-│   ├── cache.py           # 转述与转写缓存（sqlite，按内容 hash）
-│   ├── decide.py          # 决策：接话判断 / 概率闸 / probe 资格
-│   ├── speak.py           # 两条发送路径（管线内回复 / 主动发送）
-│   └── prompts.py         # 三个 prompt 模板（接话 / 概率确认 / 开话题）
+│   ├── config.py          # 配置读取 + 默认值 + 类型兜底 + 群范围解析 + 写回
+│   ├── presence.py        # 状态机：dive / active / probing / sleep 转移与到期判定
+│   ├── gate.py            # 发言闸门 + 每小时计数 + 最小间隔
+│   ├── ctx.py             # 上下文构建与渲染（文本 / 图片 / 语音 / 转发）
+│   ├── cache.py           # 转述与转写缓存（json，按内容 key）
+│   ├── decide.py          # 决策：接话判断 / 概率闸 / probe 提示词
+│   ├── scene.py           # 场景理解：关系 / 意图 / 话题 / 渲染（纯规则层）
+│   ├── naming.py          # 话题命名：提示词、清洗、解析、缓存、预算
+│   ├── manual.py          # 手动模式持久化（manual_mode.json）
+│   ├── addressed.py       # 被叫识别：纯引用 / @ / 叫名字
+│   ├── quote.py           # 追问合并时是否保留引用框
+│   ├── privacy.py         # 本机路径脱敏（含 builder 后置护栏）
+│   ├── commands.py        # 指令识别
+│   ├── forward.py         # 合并转发展开
+│   ├── segment.py         # 分段切分
+│   └── trace.py           # 发言档案
 ├── modules/
-│   ├── scheduler.py       # 后台 tick loop
-│   ├── capture.py         # 群消息捕获：维护 watermark、最后发言时间
-│   └── trigger.py         # @ / 引用 通路
+│   ├── capture.py         # 群消息捕获：维护水位线、媒体与 @/引用元信息
+│   ├── persona.py         # 人格三级回退读取
+│   ├── speak.py           # 两条发送路径的公共实现
+│   └── vision.py          # 视觉转述提示词
+├── views/panel/index.html # 管理面板
 └── tests/
-    ├── test_presence.py   # 纯逻辑，不依赖 AstrBot
-    ├── test_gate.py
-    └── test_decide.py
+    └── test_core.py       # 纯逻辑单测（426 项，不依赖 AstrBot）
 ```
 
-设计原则：`core/` 全部是**不依赖 AstrBot 的纯逻辑**，`modules/` 才碰 `event` / `context`。这样状态机、闸门、决策都能单测，不用起机器人。
+设计原则：`core/` 全部是**不依赖 AstrBot 的纯逻辑**，`modules/` 才碰 `event` / `context`。这样状态机、闸门、决策、场景层都能单测，不用起机器人。
+
+`v0.24.11` 起 `core/` 中与 AstrBot 运行时打交道的只有两处：`privacy.install_image_label_scrub()`（运行时包装核心的 `builder.prepare_request_images`，导入失败则降级跳过）与 `manual.py` 的文件读写（路径由 `main.py` 注入）。
 
 ### 12.2 关键接口
+
+> 下面是 `v0.24.11` 的实际签名（`git show` 提取，非设计稿草案）。`GroupState` / `Bundle` / `store.py` / `prompts.py` / `modules/scheduler.py` / `modules/trigger.py` 属于设计稿阶段的名字，实际实现里分别落在 `presence.GroupState`、`ctx.CtxBuffer`、`presence` 的运行时字典、`decide.DEFAULT_PROMPT` 与 `main.py` 的 `_tick_loop` / `on_group_message`。
 
 ```python
 # core/presence.py
 @dataclass
 class GroupState:
     gid: str
-    state: str                    # dive | active | probing
+    state: str                    # dive | active | probing | sleep
     entered_active_at: float
     expires_at: float
-    watermark_ts: float
-    watermark_seq: int
-    empty_ticks: int
     last_probe_at: float
     probe_deadline: float
-    speak_ts: list[float]
-    busy: bool
-    next_tick_at: float
+    ...
 
 class Presence:
     def get(self, gid: str) -> GroupState
-    def enter_active(self, gid, now) -> None
-    def extend(self, gid, now) -> bool          # False = 已被硬顶截断
-    def to_probe(self, gid, now, wait_sec) -> None
-    def to_dive(self, gid, now) -> None
-    def tick_due(self, gid, now) -> bool        # 到点则推进 next_tick_at 并返回 True
-    def snapshot(self) -> dict                  # 落盘用
+    def state_of(self, gid: str) -> str
+    def refresh(self, gid: str, now: float) -> bool
+    def on_trigger(self, gid: str, now: float) -> str
+    def force_active(self, gid: str, now: float) -> str
+    def force_dive(self, gid: str, now: float) -> None
+    def enter_sleep(self, gid: str) -> bool
+    def exit_sleep(self, gid: str, now: float) -> bool
+    def can_probe(self, gid: str, now: float, last_user_at: float) -> bool
+    def start_probe(self, gid: str, now: float, wait_sec: float) -> None
+    def tick_probe(self, gid: str, now: float, last_user_at: float) -> str
+
+def entering_sleep_window(prev_in_window: bool | None, now_in_window: bool) -> bool
+def should_sleep(manual: str, in_window: bool) -> bool
 
 # core/gate.py
-def allow(self, gid, now) -> tuple[bool, str]   # (放行, 拒绝原因)
-def lines_last_hour(self, gid, now) -> int
+class Gate:
+    def allow(self, st, now: float) -> tuple[bool, str]   # (放行, 拒绝原因)
+    def record(self, st, now: float) -> None
+    def used(self, st, now: float) -> int
+    def count_last_hour(self, st, now: float) -> int
+
+def gap_ok(last_activity_at: float, now: float, gap: float) -> bool
+def gap_blocks(force: bool, last_activity_at: float, now: float, gap: float) -> bool
 
 # core/ctx.py
 @dataclass
-class Bundle:
-    messages: list[dict]        # [{nick, uid, text, ts, kind}]
-    captions: dict[str, str]    # 消息 id -> 图片转述
-    voices: dict[str, str]      # 消息 id -> 语音转写
-    forwards: dict[str, str]    # 消息 id -> 转发摘要
+class Msg:
+    seq: int
+    gid: str
+    uid: str
+    name: str
+    text: str
+    ts: float
+    msg_id: str
+    role: str                     # user | assistant
+    at_list: list[tuple[str, str]]
+    reply_to: str
+    reply_uid: str
+    reply_name: str
+    at_bot: bool
+    reply_bot: bool
+    ...
 
-async def build(gid, limit: int, *, with_media: bool) -> Bundle
+class CtxBuffer:
+    def add(self, ...) -> Msg
+    def recent(self, gid: str, limit: int, *, upto_seq: int | None = None) -> list[Msg]
+    def find(self, gid: str, msg_id: str) -> Msg | None
+    def after(self, gid: str, seq: int) -> list[Msg]
+    def last_seq(self, gid: str) -> int
+
+def render_split(...) -> tuple[str, str]
+def render(...) -> str
+def trim_contexts(contexts, keep: int)
+def group_context_block(rendered: str, *, proactive: bool = False) -> str
 
 # core/decide.py
 @dataclass
 class Verdict:
     yes: bool
     reason: str
-    mode: str                   # rule | prob | model | trigger
+    raw: str
+    elapsed_ms: int
+    unparsed: bool
 
-async def should_reply(gid, bundle: Bundle, rng) -> Verdict
-async def probe_allowed(gid, now, rng) -> Verdict
-async def draft_probe(gid, bundle: Bundle) -> str | None
+def build_prompt(...) -> str
+async def judge(context, provider_id: str, prompt: str, *, timeout: float = 40.0) -> Verdict
+def pick_judge_provider(cfg, providers) -> tuple[str, str]
+def pick_active_action(roll: float, prob: float, judge_in_active: bool) -> str
+def pick_judge_persona(override: str, name: str, mask: str) -> tuple[str, str]
+def build_hint(pending: list[Msg], bot_names: str = "") -> str
+def build_probe_prompt(...) -> str
+async def compose_probe(...) -> str | None
 
-# core/speak.py
-async def reply_in_pipeline(event, quote_id: str | None) -> None   # 被 @ / 引用
-async def speak_proactive(gid, text: str) -> bool                  # probe
-def remember_bot_msg_id(gid, msg_id) -> None                       # 登记，供引用检测
+# core/scene.py（纯规则层，不调模型）
+class SceneBuilder:
+    def __init__(self, *, bot_uid: str = "", bot_names=None, find=None)
+    def build(self, gid: str, messages: list[Msg], *, now=None, cue: str = "",
+              proactive: bool = False, shadow: bool = False, bot_uid: str = "") -> Scene
+
+def render_scene(scene: Scene, *, max_chars: int = 2000, flow_full: int = 10) -> str
+def judge_hint(scene: Scene, *, max_chars: int = 120) -> str
+
+class SceneLog:
+    def add(self, record: dict) -> None
+    def recent(self, limit: int = 5, gid: str = "") -> list[dict]
+
+# core/naming.py（提示词与解析，模型调用在 main.py）
+def build_prompt(scene_text: str, topics: list, *, max_chars: int = 1800) -> str
+def clean_name(raw: str) -> str
+def parse_names(raw: str, count: int) -> dict[int, str]
+def topic_key(gid: str, topic) -> str
+
+class NameCache:      # 话题名缓存，按 tid 键，默认 6 小时
+class NameBudget:     # 每小时模型命名预算
+
+# core/manual.py / addressed.py / quote.py / privacy.py
+class ManualModes(dict):        # 落盘 manual_mode.json，重启恢复
+def is_pure_quote(*, reply_bot: bool, at_bot: bool, name_hit: bool) -> bool
+def quote_reply_allowed(reply_when_quote: bool) -> bool
+def keep_quote(started_seq: int | None, latest_seq: int | None) -> bool
+def scrub_request(req, *, mask_user: bool = True) -> int
+def install_image_label_scrub(log=None, *, mask_user: bool = True) -> str
 ```
 
 ### 12.3 两条发送路径（重要差异）
@@ -439,12 +511,19 @@ def remember_bot_msg_id(gid, msg_id) -> None                       # 登记，�
 
 ### 12.4 钩子注册表
 
+> 下表为 `v0.24.11` 的实际注册（`main.py` 中 `@filter.` 共 15 处）。
+
 | 钩子 | 优先级 | 用途 | 注意 |
 |---|---|---|---|
-| `event_message_type(ALL)` | 高（负数，早于其他插件） | 捕获群消息 → 更新 `watermark` / `last_msg_at` | 只读不改，禁止 `stop_event` |
-| `event_message_type(ALL)` | 次高 | 识别 `is_at_or_wake_command` 与「引用的是 bot 消息」→ 走通路 A | 需 `remember_bot_msg_id` 的 id 集合 |
-| `on_decorating_result` | 默认 | 给本插件触发的回复插 `Reply` | 只处理自己标记过的事件（`event.get_extra`） |
-| `after_message_sent` | 默认 | 登记 bot 发出的消息 id、推进水位线、`busy=False` | 主动发送路径也要登记 |
+| `event_message_type(GROUP_MESSAGE)` | 默认 | 捕获群消息 → 更新缓冲与水位线；分派「被 @ / 引用 / 叫名字 / 普通消息」四条去向 | 只读不改，禁止 `stop_event` |
+| `on_llm_request(priority=9500)` | 9500 | 本地路径脱敏（`privacy.scrub_request`），早于其他改写者 | 只改送出去的文本，不动磁盘 |
+| `on_llm_request(priority=9000)` | 9000 | 闸门命中时把已注入的群上下文摘掉（`EXTRA_BLOCKED`） | 与判定共用同一闸门 |
+| `on_llm_request(priority=8000)` | 8000 | 注入 `<group_context>`（最近 N 条 + 媒体转述 + 场景摘要） | 先裁 AstrBot 会话历史 |
+| `on_llm_request(priority=-1000)` | -1000 | 发言档案快照（记录本次请求带了哪些记忆/知识库） | 最后执行，看到的是最终 payload |
+| `on_decorating_result()` | 默认 | 插 `Reply` 引用框；工具已发过同一句则丢弃重复回复 | 只处理自己标记过的事件（`event.get_extra`） |
+| `after_message_sent()` | 默认 | 登记 bot 发出的消息、推水位线、刷新「刚说过话」时间 | 主动发送路径也要登记 |
+| `on_llm_response()` | 默认 | 记录判定与生成耗时、写发言档案 | — |
+| `command(...)` + `permission_type(ADMIN)` | 默认 | `/chatterbox` `/onair` `/lurk` `/offair` | 命令消息本身不进活跃 |
 
 **优先级按本插件功能需要设置**，不依赖其他插件的优先级数字；与其他群聊类插件同时启用时，按 §8 的建议只保留其中一套决策逻辑。
 
@@ -452,8 +531,10 @@ def remember_bot_msg_id(gid, msg_id) -> None                       # 登记，�
 
 ```python
 async def initialize(self):
-    self._task = asyncio.create_task(self._scheduler_loop())   # 1s 醒一次
-    await self._store.load()
+    self._task = asyncio.create_task(self._tick_loop())        # 1s 醒一次
+    install_image_label_scrub(logger.info)                     # 脱敏后置护栏
+    self.manual.load()                                         # 恢复手动模式
+    self.names.load(); self.scenes_log.load()                  # 话题名缓存 / 场景档案
 
 async def terminate(self):
     self._alive = False
@@ -461,14 +542,18 @@ async def terminate(self):
         self._task.cancel()
         with suppress(asyncio.CancelledError):
             await self._task
-    await self._store.flush()          # 确保状态落盘
+    self.names.save(force=True); self.scenes_log.save()        # 缓存落盘
 ```
 
 循环体内 `except Exception: logger.warning(...)` 后继续，**任何单个群的异常都不能中断整个循环**（否则一次报错就永久停止看群，且表面看不出来）。
 
+状态持久化的边界：手动模式、话题命名缓存、场景档案、转述缓存会落盘；状态机（活跃剩余时间、冷却、闸门计数、上下文环形缓冲）只在内存，插件重载即清零。
+
 ---
 
-## 13. 开发顺序（下一步）
+## 13. 开发顺序（历史记录）
+
+> 本节是 2026-11-08 排的施工顺序，**已全部完成**，保留下来作为实现脉络。实际落地时 `store.py` / `prompts.py` / `modules/scheduler.py` / `modules/trigger.py` 没有拆成独立文件：状态持久化只做了手动模式与各类缓存（状态机仍是内存态），提示词并入 `decide.py`，tick loop 与消息捕获直接写在 `main.py`。
 
 | 步 | 内容 | 产出 |
 |---|---|---|
@@ -480,3 +565,5 @@ async def terminate(self):
 | 6 | `decide.py` 的 probe 分支 + `speak_proactive` | 主动开话题（M4） |
 
 按此顺序，**每一步都能独立验收**，且第 2 步之后即使其他全没写，插件也不会破坏现有群聊行为（主动发言影子）。
+
+`v0.20.0` 之后新增的三块（场景理解 `scene.py`、话题命名 `naming.py`、隐私脱敏 `privacy.py`）不在原设计稿范围内，属于「让判定看得懂谁在跟谁说话」与「不把本机信息说漏」两个方向的后续演进。

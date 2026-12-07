@@ -77,7 +77,7 @@
         "description": "启用休眠",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭。开启后，在下面这个时间段里：不主动判定、不主动说话，只按设定节奏读群；被 @ 或引用 bot 仍会正常回复，但不进入活跃（不续期）。时间按 AstrBot 所在服务器的本地时间计算。"
+        "hint": "默认关闭，开源版不内置作者作息。开启后，在下面这个时间段里：不主动判定、不主动说话，只按设定节奏读群；@ / 引用 / 叫名字默认也不回（想恢复照回请打开 reply_when_addressed）。时间按 AstrBot 所在服务器的本地时间计算。"
       },
       "start": {
         "description": "每天几点开始休眠",
@@ -96,6 +96,24 @@
         "type": "float",
         "default": 30.0,
         "hint": "只更新上下文和图片转述，不判定、不发言。醒来后第一次判定能看到休眠期间的新消息，但受「注入最近多少条消息」上限约束，不保证覆盖全部历史。"
+      },
+      "reply_when_addressed": {
+        "description": "休眠中被 @ / 引用时是否回复",
+        "type": "bool",
+        "default": false,
+        "hint": "关（默认）：@、引用 bot、叫名字都不回，只默默记进缓冲，早上醒来再看。开：恢复旧行为，会照回但不进入活跃。"
+      }
+    }
+  },
+  "addressed": {
+    "description": "被叫到",
+    "type": "object",
+    "items": {
+      "reply_when_quote": {
+        "description": "被引用时是否回复",
+        "type": "bool",
+        "default": false,
+        "hint": "关（默认）：消息里只有「引用 bot 的消息」、既没 @ 你也没叫你名字时，不判定、不回复、不进活跃——别的机器人引用你时不会来回刷屏；这条消息仍会记进上下文。开：恢复旧行为，被引用即回复。真人左滑引用时客户端会同时 @ 你，所以不受这个开关影响，照回。"
       }
     }
   },
@@ -203,6 +221,95 @@
         "type": "bool",
         "default": true,
         "hint": "群里的图片有相当比例是收藏/商城表情（sub_type=1），跳过能省识图成本，上下文里记为 [表情]。"
+      }
+    }
+  },
+  "scene": {
+    "description": "场景层（谁在跟谁说话）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用场景层",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后把群聊渲染成「当前话题 / 关系 / 在聊什么」，替代原来平铺的最近 N 条。关掉立即回到旧渲染。"
+      },
+      "shadow": {
+        "description": "影子上线（只记录不注入）",
+        "type": "bool",
+        "default": true,
+        "hint": "开着时场景照常构建并写进 scene.json，但注入仍用旧格式。先跑一天，用面板「场景」对比没问题再关掉。"
+      },
+      "window": {
+        "description": "场景里放最近多少条",
+        "type": "int",
+        "default": 25,
+        "hint": "同时决定话题聚类看多少条。比原来的 30 少一点，因为每条多了「→ 谁」的关系标注，太长反而稀释注意力。"
+      },
+      "max_chars": {
+        "description": "场景正文最多多少字",
+        "type": "int",
+        "default": 2000,
+        "hint": "超出后先裁最早的消息，再裁媒体和话题。"
+      },
+      "flow_full": {
+        "description": "最近几条完整显示",
+        "type": "int",
+        "default": 10,
+        "hint": "更早的折叠成每条 40 字。"
+      },
+      "topic_enabled": {
+        "description": "提取在聊的话题",
+        "type": "bool",
+        "default": true,
+        "hint": "规则版只给关键词名（如「男女/女的」），不会生造抽象名。"
+      },
+      "topic_max": {
+        "description": "最多显示几个话题",
+        "type": "int",
+        "default": 3,
+        "hint": "按最后发言时间保留最新的几个，多出来的不展示（也不参与判定摘要）。"
+      },
+      "topic_idle_end_min": {
+        "description": "话题静默几分钟算结束",
+        "type": "float",
+        "default": 8.0,
+        "hint": "结束后仍保留半小时用于展示，但状态标为「已结束」。"
+      },
+      "sticker_placeholder": {
+        "description": "保留 [表情] 占位",
+        "type": "bool",
+        "default": true,
+        "hint": "关掉后表情包消息完全不进场景。"
+      },
+      "topic_semantic": {
+        "description": "用模型给话题起人话名",
+        "type": "bool",
+        "default": true,
+        "hint": "规则层只能拼关键词（如「男/女的」）；开着时后台让模型概括成一句话，下次注入生效。关掉就只用关键词名。"
+      },
+      "semantic_provider_id": {
+        "description": "话题命名用的模型",
+        "type": "string",
+        "default": "",
+        "hint": "留空则不启用模型命名，话题只用关键词名。想用人话名就填 AstrBot 里的 provider id，小模型够用。"
+      },
+      "semantic_budget_per_hour": {
+        "description": "每群每小时最多命名几次",
+        "type": "int",
+        "default": 3,
+        "hint": "同一个话题只命名一次，之后走缓存；这个上限防的是话题频繁切换。"
+      },
+      "semantic_timeout_sec": {
+        "description": "命名超时（秒）",
+        "type": "float",
+        "default": 8.0,
+        "hint": "超时就用关键词名，不影响回复。"
+      },
+      "names_ttl_hours": {
+        "description": "话题名缓存保留几小时",
+        "type": "float",
+        "default": 6.0
       }
     }
   },
@@ -336,9 +443,20 @@
       }
     }
   },
-  "debug": {
-    "description": "调试",
+  "privacy": {
+    "description": "隐私",
     "type": "object",
+    "items": {
+      "mask_local_paths": {
+        "description": "抹掉送进模型的本地路径",
+        "type": "bool",
+        "default": true,
+        "hint": "AstrBot 会给每张图、每个附件附一条「original path C:\\Users\\<登录名>\\...」文本，模型能从中读出本机用户名（2026-12-04 在群里说漏过）。开着时替换成「<本地文件 文件名>」，只改发给模型的那份文本，不动磁盘文件。"
+      }
+    }
+  },
+  "debug": {
+    "description": "调试",    "type": "object",
     "items": {
       "shadow_mode": {
         "description": "主动发言影子模式（不主动说话）",

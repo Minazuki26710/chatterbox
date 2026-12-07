@@ -95,6 +95,51 @@ def forward_ids(event: Any) -> list[str]:
     return out
 
 
+def at_pairs(event: Any) -> list[tuple[str, str]]:
+    """返回消息里全部 @ 的 [(uid, name)]，含 @全体（uid="all"）。
+
+    判定模型看不到 @ 组件，场景层要判断"在跟谁说话"，所以这里全量保留，
+    不能只留第一个：`@bot @B` 里 B 也要出现在渲染文本里。
+    """
+    out: list[tuple[str, str]] = []
+    try:
+        chain = event.get_messages() or []
+    except Exception:  # noqa: BLE001
+        return out
+    for comp in chain:
+        if type(comp).__name__ != "At":
+            continue
+        qq = str(getattr(comp, "qq", "") or "").strip()
+        if not qq:
+            continue
+        name = str(getattr(comp, "name", "") or "").strip()
+        out.append((qq, name))
+    return out
+
+
+def reply_meta(event: Any, self_id: str = "") -> tuple[str, str, str]:
+    """返回引用信息 (目标消息 id, 被引用者 uid, 被引用者昵称)。
+
+    AstrBot 的 Reply 组件（components.py:748）带 id / sender_id /
+    sender_nickname。消息 id 拿不到但确认引用的是 bot 时，id 记 "bot"，
+    场景层据此仍能判出「在回复我」。
+    """
+    try:
+        chain = event.get_messages() or []
+    except Exception:  # noqa: BLE001
+        return "", "", ""
+    for comp in chain:
+        if type(comp).__name__ != "Reply":
+            continue
+        rid = str(getattr(comp, "id", "") or "").strip()
+        sender = str(getattr(comp, "sender_id", "") or "").strip()
+        nick = str(getattr(comp, "sender_nickname", "") or "").strip()
+        if not rid and sender and self_id and sender == self_id:
+            rid = "bot"
+        return rid, sender, nick
+    return "", "", ""
+
+
 def is_sticker_data(data: Any) -> bool:
     """判断一个 OneBot 图片段是不是「表情包」。
 
@@ -133,6 +178,27 @@ def image_segments(event: Any) -> list[tuple[str, bool]]:
     return [(u, False) for u in _image_urls(event)]
 
 
+_ERROR_MARKS = (
+    "LLM 响应错误",
+    "LLM响应错误",
+    "All chat models failed",
+    "APIConnectionError",
+    "API 请求失败",
+)
+
+
+def is_system_error(text: str) -> bool:
+    """别的 bot 的报错被当成群消息收进来，会被模型当作「有人在说话」。
+
+    只拦短的、带明确报错标记的文本：超过 300 字的可能是群友在引用/讨论报错，
+    不拦，免得把正常聊天也丢掉。
+    """
+    body = (text or "").strip()
+    if not body or len(body) > 300:
+        return False
+    return any(mark in body for mark in _ERROR_MARKS)
+
+
 class Capture:
     def __init__(
         self,
@@ -150,6 +216,11 @@ class Capture:
         self._skip_prefixes = tuple(skip_prefixes or ())
         self.last_seen: dict[str, float] = {}  # 群号 -> 最后一条群友消息时间
         self.origin: dict[str, str] = {}  # 群号 -> unified_msg_origin（取人格要用）
+
+    @property
+    def self_id(self) -> str:
+        """bot 自己的 QQ 号（第一次 feed 时从事件里学到）。"""
+        return self._self_id
 
     def _flags(self, event: Any, text: str, self_id: str) -> str:
         """标出这条消息是不是在叫 bot。判定模型看不到 @ 组件，必须靠这里补。"""
@@ -196,16 +267,32 @@ class Capture:
 
         uid = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
         self_id = str(getattr(event, "get_self_id", lambda: "")() or self._self_id or "")
+        if self_id:
+            self._self_id = self_id
         if uid and self_id and uid == self_id:
             return None  # bot 自己的消息不进水位线
 
         text = str(getattr(event, "get_message_str", lambda: "")() or "").strip()
+        if text and is_system_error(text):
+            if log:
+                log.debug(f"[话匣子] 跳过错误文本 {gid}: {text[:60]}")
+            return None  # 别的 bot 的报错不当聊天
         if text and any(text.startswith(p) for p in self._skip_prefixes if p):
             return None  # 指令不当聊天
         if not text:
             text = "[表情]" if sticker_only else _placeholder(event)
 
         name = str(getattr(event, "get_sender_name", lambda: "")() or uid or "群友").strip()
+        reply_to, reply_uid, _reply_nick = reply_meta(event, self_id)
+        at_list = at_pairs(event)
+        # 精确区分「@ 了 bot」和「只引用了 bot 的消息」：AstrBot 把引用也算唤醒，
+        # 只靠 is_at_or_wake_command 会把别的 bot 的引用当成 @。
+        at_bot = bool(
+            self_id and any(str(qq) == self_id for qq, _n in at_list)
+        )
+        reply_bot = bool(
+            (reply_to or "") == "bot" or (reply_uid and self_id and reply_uid == self_id)
+        )
         msg = self.buf.add(
             gid,
             role="user",
@@ -216,7 +303,15 @@ class Capture:
             images=images if images is not None else _image_urls(event),
             voices=voices if voices is not None else voice_ids(event),
             forwards=forwards if forwards is not None else forward_ids(event),
+            msg_id=str(
+                getattr(getattr(event, "message_obj", None), "message_id", "") or ""
+            ),
+            at_list=at_list,
+            reply_to=reply_to,
+            at_bot=at_bot,
+            reply_bot=reply_bot,
         )
+        # 被引用的消息若还在缓冲里，M1 场景层按 id 查；这里不额外存昵称
         self.last_seen[gid] = time.time()
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         if umo:

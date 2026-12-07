@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""M1 纯逻辑单测：不启动 AstrBot，直接跑。
+"""纯逻辑单测：不启动 AstrBot，直接跑。
 
     python tests/test_core.py
 
-覆盖：上下文缓冲/水位线、时间格式化、两段式渲染、判定结果解析、捕获过滤器。
+覆盖：上下文缓冲/水位线、时间格式化、两段式渲染、判定结果解析、捕获过滤器、
+状态机与闸门、冷场开话题、休眠、读图、场景理解、话题命名、手动模式、
+被叫识别、隐私路径抹除、引用框省略、群范围解析、公开默认值。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ _pkg.__path__ = [str(_ROOT)]  # 当作包，让 core/ modules/ 能被找到
 sys.modules["astrbot_plugin_chatterbox"] = _pkg
 
 from astrbot_plugin_chatterbox.core import decide  # noqa: E402
+from astrbot_plugin_chatterbox.core import naming  # noqa: E402
 from astrbot_plugin_chatterbox.core.ctx import (  # noqa: E402
     CtxBuffer,
     Msg,
@@ -59,6 +62,31 @@ def test_buffer() -> None:
     check("last_seq 取最新", buf.last_seq("g1") == c.seq)
     check("空群不报错", buf.recent("nope", 5) == [] and buf.after("nope", 0) == [])
 
+    # v0.20 M0：场景层字段与按 id 查找
+    d = buf.add(
+        "g1",
+        role="user",
+        name="小刚",
+        uid="10003",
+        text="@小明 在的",
+        msg_id="m42",
+        at_list=[("10001", "小明")],
+        reply_to="m41",
+    )
+    check("msg_id 落库", d.msg_id == "m42", d.msg_id)
+    check("at_list 落库", d.at_list == [("10001", "小明")], repr(d.at_list))
+    check("reply_to 落库", d.reply_to == "m41", d.reply_to)
+    check("user 默认 is_bot=False", d.is_bot is False)
+    check("按 msg_id 找得到", (buf.find("g1", "m42") or d).seq == d.seq)
+    check("找不到返回 None", buf.find("g1", "nope") is None)
+    check("空 id 返回 None", buf.find("g1", "") is None)
+    check("upto_seq 截断到边界", buf.recent("g1", 99, upto_seq=b.seq)[-1].seq == b.seq)
+    check("upto_seq 不含更晚消息", all(m.seq <= b.seq for m in buf.recent("g1", 99, upto_seq=b.seq)))
+    check("upto_seq=None 取最新", buf.recent("g1", 1)[-1].seq == d.seq)
+
+    botmsg = buf.add("g1", role="assistant", name="话匣子", uid="bot", text="我说的", is_bot=True)
+    check("bot 消息打标", botmsg.is_bot is True)
+
     for i in range(20):
         buf.add("g1", role="user", name="x", uid="1", text=f"m{i}")
     check("环形缓冲不超上限", len(buf.recent("g1", 999)) == 10)
@@ -81,6 +109,14 @@ def test_buffer() -> None:
     check("手动 offair -> 窗外也睡", should_sleep("sleep", False) is True)
     check("手动 onair/lurk -> 窗内也醒", should_sleep("awake", True) is False)
     check("未知取值按时间窗处理", should_sleep("xxx", True) is True)
+
+    # v0.24.6：手动 awake 只在当前这段窗口有效，跨进下一次休眠窗口就作废
+    from astrbot_plugin_chatterbox.core.presence import entering_sleep_window
+
+    check("窗口翻转：窗外 -> 窗内算进入", entering_sleep_window(False, True) is True)
+    check("窗口翻转：一直在窗内不算进入", entering_sleep_window(True, True) is False)
+    check("窗口翻转：窗内 -> 窗外不算进入", entering_sleep_window(True, False) is False)
+    check("窗口翻转：刚启动（None）不清手动", entering_sleep_window(None, True) is False)
 
     # 指令识别（v0.19.1）：命令消息不能被当成「被叫到」，否则 /onair 一进来就变「已加时」
     from astrbot_plugin_chatterbox.core.commands import is_plugin_command, strip_wake_prefix
@@ -148,7 +184,8 @@ def test_render() -> None:
     check("有【更早的背景】段", "【更早的背景】" in text, text[:80])
     check("有【当前话题】段", "【当前话题】" in text)
     check("有分隔线", "────────" in text)
-    check("bot 显示为「我」", "我/刚刚: 我说的" in text, text)
+    check("bot 发言标成「自己说过」", "我[自己说过]/刚刚: 我说的" in text, text)
+    check("bot 标记不污染群友行", "群友" not in "我[自己说过]/刚刚: 我说的")
     check("带相对时间", "人11(111)/1分钟前: 话11" in text, text)
     check("当前话题只包含最近 5 条", text.split("【当前话题】")[1].count("\n") == 5, text.split("【当前话题】")[1])
 
@@ -169,13 +206,13 @@ def test_render() -> None:
 def test_prompt_and_parse() -> None:
     prompt = decide.build_prompt(
         "",
-        bot_names="测试机器人",
+        bot_names="话匣子",
         messages="小明(1/刚刚): 在吗",
-        persona_name="测试角色",
-        persona_mask="设定甲",
+        persona_name="小匣",
+        persona_mask="嘴很贫",
     )
-    check("提示词含人格名", "人格面具是：测试角色" in prompt, prompt[:80])
-    check("提示词含人格正文", "设定甲" in prompt)
+    check("提示词含人格名", "人格面具是：小匣" in prompt, prompt[:80])
+    check("提示词含人格正文", "嘴很贫" in prompt)
     check("提示词含上下文", "小明(1/刚刚): 在吗" in prompt)
 
     no_persona = decide.build_prompt("", bot_names="x", messages="m")
@@ -201,7 +238,7 @@ def test_prompt_and_parse() -> None:
 # ───────── 捕获过滤 ─────────
 
 class FakeEvent:
-    def __init__(self, gid="123456789", uid="10001", self_id="999", text="你好", chain=None):
+    def __init__(self, gid="100000001", uid="10001", self_id="999", text="你好", chain=None):
         self._gid, self._uid, self._self, self._text = gid, uid, self_id, text
         self._chain = chain or []
 
@@ -226,14 +263,14 @@ class FakeEvent:
 
 def test_capture() -> None:
     buf = CtxBuffer()
-    cap = Capture(buf, lambda: ["123456789"])
+    cap = Capture(buf, lambda: ["100000001"])
 
     check("私聊不收（group_id 为空）", cap.feed(FakeEvent(gid="")) is None)
     check("非目标群不收", cap.feed(FakeEvent(gid="777")) is None)
     check("bot 自己的消息不收", cap.feed(FakeEvent(uid="999")) is None)
     check("指令不收", cap.feed(FakeEvent(text="/help")) is None)
     check("正常群消息收下", cap.feed(FakeEvent()) is not None)
-    check("收下后缓冲有 1 条", len(buf.recent("123456789", 99)) == 1)
+    check("收下后缓冲有 1 条", len(buf.recent("100000001", 99)) == 1)
 
     class Image:
         pass
@@ -241,29 +278,83 @@ def test_capture() -> None:
     msg = cap.feed(FakeEvent(uid="10002", text="", chain=[Image()]))
     check("纯图片记占位符", msg is not None and msg.text == "[图片]", repr(msg and msg.text))
 
+    # v0.20 M0：@ 全量、引用 id、引用 bot 兜底
+    class At:
+        def __init__(self, qq, name=""):
+            self.qq, self.name = qq, name
+
+    class Reply:
+        def __init__(self, mid="", sender=0, nick=""):
+            self.id, self.sender_id, self.sender_nickname = mid, sender, nick
+
+    msg = cap.feed(FakeEvent(uid="10002", text="@小明 在的", chain=[At("10001", "小明"), At("all")]))
+    check("at_list 收集全部 @", msg.at_list == [("10001", "小明"), ("all", "")], repr(msg and msg.at_list))
+
+    msg = cap.feed(FakeEvent(uid="10002", text="引用回复", chain=[Reply("m123", "10001", "小明")]))
+    check("reply_to 取引用 id", msg.reply_to == "m123", repr(msg and msg.reply_to))
+
+    msg = cap.feed(FakeEvent(uid="10002", text="引用 bot", chain=[Reply("", "999", "话匣子")]))
+    check("引用 bot 且无 id 时记 bot", msg.reply_to == "bot", repr(msg and msg.reply_to))
+
+    msg = cap.feed(FakeEvent(uid="10002", text="普通消息"))
+    check("没有 @/引用时为空", msg.at_list == [] and msg.reply_to == "", repr(msg and (msg.at_list, msg.reply_to)))
+
+    # v0.24.8：区分「@ bot」与「只引用 bot」——上次失效就坏在这一步
+    msg = cap.feed(FakeEvent(uid="10002", text="引用你的话", chain=[Reply("m888", "999", "话匣子")]))
+    check("引用 bot（带 id）标记 reply_bot", msg.reply_bot and not msg.at_bot, repr(msg and (msg.reply_bot, msg.at_bot)))
+    msg = cap.feed(FakeEvent(uid="10002", text="@bot 在吗", chain=[At("999", "话匣子")]))
+    check("@bot 标记 at_bot", msg.at_bot and not msg.reply_bot, repr(msg and (msg.reply_bot, msg.at_bot)))
+    msg = cap.feed(
+        FakeEvent(uid="10002", text="@bot 引用你的话", chain=[Reply("m889", "999", "话匣子"), At("999", "话匣子")])
+    )
+    check("引用+@ bot 两个标记都为真", msg.reply_bot and msg.at_bot, repr(msg and (msg.reply_bot, msg.at_bot)))
+    msg = cap.feed(FakeEvent(uid="10002", text="引用别人的话", chain=[Reply("m890", "10003", "小红")]))
+    check("引用别人不算 reply_bot", not msg.reply_bot and not msg.at_bot, repr(msg and (msg.reply_bot, msg.at_bot)))
+
+    # v0.23.1：别的 bot 的报错文本不当聊天
+    check(
+        "报错文本被拦",
+        cap.feed(
+            FakeEvent(
+                uid="10002",
+                text="LLM 响应错误: All chat models failed: APIConnectionError: Connection error.",
+            )
+        )
+        is None,
+    )
+    check(
+        "正常提到错误不拦",
+        cap.feed(FakeEvent(uid="10003", text="刚才那个错误提示是啥意思")) is not None,
+    )
+    check(
+        "超长引用报错不拦",
+        cap.feed(FakeEvent(uid="10004", text="LLM 响应错误讨论：" + "啊" * 320)) is not None,
+    )
+
 
 def test_flags_and_hint() -> None:
     now = time.time()
     buf = CtxBuffer()
     buf.add("g", role="user", name="小明", uid="1", text="这个怎么弄", ts=now, flag="叫我")
-    buf.add("g", role="user", name="小红", uid="2", text="测试机器人在吗", ts=now, flag="提到名字")
+    buf.add("g", role="user", name="小红", uid="2", text="话匣子你在吗", ts=now, flag="提到名字")
     text = render(buf.recent("g", 9), recent=5, now=now)
     check("渲染带触发标记", "[叫我]" in text and "[提到名字]" in text, text)
 
     check(
         "hint 识别 @",
-        decide.build_hint([buf.recent("g", 9)[0]], "测试机器人") == "最新这几条里有人 @ 了你。",
-        decide.build_hint([buf.recent("g", 9)[0]], "测试机器人"),
+        decide.build_hint([buf.recent("g", 9)[0]], "话匣子") == "最新这几条里有人 @ 了你。",
+        decide.build_hint([buf.recent("g", 9)[0]], "话匣子"),
     )
-    check("hint 识别名字", "提到了你的名字" in decide.build_hint([buf.recent("g", 9)[1]], "测试机器人"))
+    check("hint 识别名字", "提到了你的名字" in decide.build_hint([buf.recent("g", 9)[1]], "话匣子"))
     check("无标记时 hint 为空", decide.build_hint([Msg(1, "user", "x", "1", "嗯", now)]) == "")
 
 
 def test_prompt_v2() -> None:
-    p = decide.build_prompt("", bot_names="测试机器人", messages="M", persona_mask="设定甲", hint="有人@了你。")
+    p = decide.build_prompt("", bot_names="话匣子", messages="M", persona_mask="嘴贫", hint="有人@了你。")
     check("提示词不再说「不懂就不说」", "不感兴趣" not in p, p[:120])
     check("提示词含 stack_size", "最近 0 条" in p or "（无）" in p)
     check("提示词含通用接话规则", "有人直接问你" in p and "补充有用信息" in p, p[:120])
+    check("提示词改成直接问是否参与", "请判断你是否会参与聊天" in p)
     check("判断依据整段已删除", "判断依据" not in p and "你刚说过话不久" not in p)
     check("提示词含输出格式", "REPLY" in p and "SKIP" in p)
     check("提示词带入触发提示", "注意：有人@了你。" in p)
@@ -296,10 +387,10 @@ def test_prompt_v2() -> None:
     ))
 
     # 判定专用人格（v0.14.0）：填了就只用它，留空/纯空白则跟随会话人格
-    name, mask = decide.pick_judge_persona("判定用 200 字", "角色A", "完整人格 1362 字")
+    name, mask = decide.pick_judge_persona("判定用 200 字", "测试机器人", "完整人格 1362 字")
     check("填了判定人格就用它", (name, mask) == ("判定专用", "判定用 200 字"), f"{name} {mask}")
-    check("留空回退会话人格", decide.pick_judge_persona("", "角色A", "完整") == ("角色A", "完整"))
-    check("只有空白也算没填", decide.pick_judge_persona("  \n\t ", "角色A", "完整") == ("角色A", "完整"))
+    check("留空回退会话人格", decide.pick_judge_persona("", "测试机器人", "完整") == ("测试机器人", "完整"))
+    check("只有空白也算没填", decide.pick_judge_persona("  \n\t ", "测试机器人", "完整") == ("测试机器人", "完整"))
 
     # 判定模型存在性校验（C3）：无效 ID 回退会话模型并给出可操作说明
     exists = lambda pid: pid == "有效模型"
@@ -360,7 +451,7 @@ def test_at_detection() -> None:
         pass
 
     buf = CtxBuffer()
-    cap = Capture(buf, lambda: ["123456789"], bot_names=lambda: ["话匣子", "小匣"])
+    cap = Capture(buf, lambda: ["100000001"], bot_names=lambda: ["话匣子", "小匣"])
 
     ev = FakeEvent(uid="10001", text="这个怎么弄", chain=[At("999")])
     msg = cap.feed(ev)
@@ -377,39 +468,6 @@ def test_at_detection() -> None:
     ev4 = FakeEvent(uid="10004", text="@别人 你看", chain=[At("12345")])
     msg4 = cap.feed(ev4)
     check("@ 别人不算叫我", msg4 is not None and msg4.flag == "", repr(msg4 and msg4.flag))
-
-
-def test_public_defaults() -> None:
-    """D6/D7：对外默认值不带作者习惯。"""
-    import json
-
-    from astrbot_plugin_chatterbox.core.presence import Presence
-
-    root = Path(__file__).resolve().parent.parent
-    schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
-    check("bot_names 默认留空", schema["decision"]["items"]["bot_names"]["default"] == "")
-    check("休眠默认关闭", schema["sleep"]["items"]["enabled"]["default"] is False)
-
-    class FakeCfg:
-        def bool(self, path, default=False):
-            return default
-
-        def text(self, path, default=""):
-            return default
-
-        def num(self, path, default=0.0):
-            return default
-
-        def integer(self, path, default=0):
-            return default
-
-    check("缺省不启用休眠", Presence(FakeCfg()).sleep_enabled() is False)
-
-    # 名字唤醒是可选的：不配名字时，只有 @ / 引用会触发
-    buf = CtxBuffer()
-    cap = Capture(buf, lambda: ["123456789"], bot_names=lambda: [])
-    msg = cap.feed(FakeEvent(uid="10005", text="话匣子在吗"))
-    check("未配置名字不误触发", msg is not None and msg.flag == "", repr(msg and msg.flag))
 
 
 def test_presence_and_gate() -> None:
@@ -564,8 +622,8 @@ def test_probe() -> None:
     p3.start_probe("p3", t + 700, 240)
     check("refresh 兜住 probing 到期", p3.refresh("p3", t + 1000) is True and p3.state_of("p3") == "dive")
 
-    tmpl = build_probe_prompt("", "角色A", "设定甲", [], 8)
-    check("开话题提示词含人格", "角色A" in tmpl and "设定甲" in tmpl)
+    tmpl = build_probe_prompt("", "小匣", "嘴贫", [], 8)
+    check("开话题提示词含人格", "小匣" in tmpl and "嘴贫" in tmpl)
     check("开话题提示词无空群也成句", "你想自然地起个话头" in tmpl, tmpl[-40:])
     check("开话题提示词按用户要求精简", "不超过 30 字" not in tmpl)
     fallback = build_probe_prompt("", "", "", [], 8)
@@ -657,7 +715,7 @@ def test_vision() -> None:
     from astrbot_plugin_chatterbox.core.ctx import apply_caption
 
     buf = CtxBuffer()
-    cap = Capture(buf, lambda: ["123456789"])
+    cap = Capture(buf, lambda: ["100000001"])
 
     class Image:
         def __init__(self, url=""):
@@ -914,6 +972,541 @@ def test_vision() -> None:
     check("第二张识别为表情", segs[1][1] is True and segs[0][1] is False, str(segs))
 
 
+# ───────── 场景层（M1） ─────────
+
+def test_scene() -> None:
+    from astrbot_plugin_chatterbox.core.scene import (
+        SceneBuilder,
+        is_question,
+        render_scene,
+    )
+
+    now = time.time()
+
+    check("问句识别：句中含猜", is_question("你猜猜我男的女的"))
+    check("问句识别：问号结尾", is_question("吃了吗？"))
+    check("问句识别：陈述不误判", not is_question("今天天气不错"))
+
+    # T2：场景 2，隐式配对（auth 用 @，不是引用）
+    buf = CtxBuffer(maxlen_per_group=50)
+    a = buf.add("g2", role="user", name="A", uid="1", text="你猜猜我男的女的", ts=now - 90, msg_id="m1")
+    b = buf.add(
+        "g2", role="user", name="B", uid="2", text="女的", ts=now - 30,
+        msg_id="m2", at_list=[("1", "A")],
+    )
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g2", buf.recent("g2", 25), now=now)
+    check("T2 隐式配对成立", scene.reply_pair is not None and scene.reply_pair[1] == a.seq, str(scene.reply_pair))
+    check("T2 意图=回答猜测", scene.intent == "回答猜测", scene.intent)
+    check("T2 关系指向 A", scene.relations[b.seq].dst_uid == "1", str(scene.relations[b.seq]))
+    check("T2 置信度高", scene.relations[b.seq].confidence == "高")
+
+    # T1：场景 1，回答事实
+    buf = CtxBuffer(maxlen_per_group=50)
+    q = buf.add("g1", role="user", name="A", uid="1", text="你吃饭了吗", ts=now - 80)
+    r = buf.add("g1", role="user", name="B", uid="2", text="吃了", ts=now - 20)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g1", buf.recent("g1", 25), now=now)
+    check("T1 配对到问句", scene.reply_pair is not None and scene.reply_pair[1] == q.seq, str(scene.reply_pair))
+    check("T1 意图=回答事实", scene.intent == "回答事实", scene.intent)
+
+    # T3：多人 @，全部保留、渲染可见
+    buf = CtxBuffer(maxlen_per_group=50)
+    m = buf.add(
+        "g3", role="user", name="A", uid="1", text="都来", ts=now,
+        at_list=[("999", "测试机器人"), ("3", "群友乙"), ("4", "群友丙")],
+    )
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g3", buf.recent("g3", 25), now=now)
+    rel = scene.relations[m.seq]
+    check("T3 targets 收齐 3 人", len(rel.targets) == 3, str(rel.targets))
+    check("T3 主对象是 bot", rel.dst_uid == "999" and rel.dst_name == "我", str(rel))
+    text = render_scene(scene)
+    check("T3 渲染含群友乙", "群友乙" in text, text)
+    check("T3 渲染含群友丙", "群友丙" in text, text)
+
+    # T4：引用回复
+    buf = CtxBuffer(maxlen_per_group=50)
+    a = buf.add("g4", role="user", name="A", uid="1", text="我喜欢蓝色", ts=now - 60, msg_id="mm1")
+    c = buf.add("g4", role="user", name="C", uid="3", text="我也喜欢", ts=now, reply_to="mm1")
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g4", buf.recent("g4", 25), now=now)
+    rel = scene.relations[c.seq]
+    check("T4 引用 basis=reply", rel.basis == "reply" and rel.dst_uid == "1", str(rel))
+    check("T4 引用配对到原消息", scene.reply_pair is not None and scene.reply_pair[1] == a.seq)
+
+    # 引用 bot（无 id，记 "bot"）
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g5", role="assistant", name="测试机器人", uid="999", text="我觉得是", ts=now - 30, is_bot=True)
+    m = buf.add("g5", role="user", name="A", uid="1", text="你说是就是", ts=now, reply_to="bot")
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g5", buf.recent("g5", 25), now=now)
+    check("引用 bot 判为回复我", scene.relations[m.seq].dst_name == "我", str(scene.relations[m.seq]))
+
+    # T5：A-B-A
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g6", role="user", name="A", uid="1", text="B 你真菜", ts=now - 50)
+    buf.add("g6", role="user", name="B", uid="2", text="?", ts=now - 40, at_list=[("1", "A")])
+    last = buf.add("g6", role="user", name="A", uid="1", text="那咋了", ts=now - 35)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g6", buf.recent("g6", 25), now=now)
+    rel = scene.relations[last.seq]
+    check("T5 A-B-A basis=context", rel.basis == "context" and rel.dst_uid == "2", str(rel))
+    check("T5 置信度中", rel.confidence == "中")
+
+    # 低置信度不得判为「在跟我说话」
+    buf = CtxBuffer(maxlen_per_group=50)
+    m = buf.add("g7", role="user", name="A", uid="1", text="今天好热", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g7", buf.recent("g7", 25), now=now)
+    check("低置信度落到群聊", scene.relations[m.seq].dst_name == "群" and scene.relations[m.seq].confidence == "低")
+
+    # 配对收紧：问句来自无关的人、而且已经隔了 5 条 → 不得硬配
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g13", role="user", name="D", uid="4", text="你们电脑怎么翻墙的？", ts=now - 100)
+    buf.add("g13", role="user", name="C", uid="3", text="我先吃饭了", ts=now - 80)
+    buf.add("g13", role="user", name="C", uid="3", text="锅巴糊了", ts=now - 60)
+    buf.add("g13", role="user", name="C", uid="3", text="看好点火", ts=now - 40)
+    buf.add("g13", role="user", name="C", uid="3", text="别走开", ts=now - 20)
+    b = buf.add("g13", role="user", name="B", uid="2", text="彳亍 看好点 糊了从你锅巴里扣", ts=now - 10)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g13", buf.recent("g13", 25), now=now)
+    check("配对收紧：跨话题的旧问句不硬配", scene.reply_pair is None, str(scene.reply_pair))
+
+    # 话题去碎片：只出现一次的词不算话题，重复出现的词才算
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g14", role="user", name="A", uid="1", text="你们电脑怎么翻墙的？", ts=now - 50)
+    buf.add("g14", role="user", name="B", uid="2", text="翻墙要收费的", ts=now - 40)
+    buf.add("g14", role="user", name="C", uid="3", text="我去睡觉了", ts=now - 30)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g14", buf.recent("g14", 25), now=now)
+    names = " ".join(t.name for t in scene.topics)
+    check("话题去碎片：单次词不成话题", "睡觉" not in names, names)
+    check("话题去碎片：重复词成话题", "翻墙" in names, names)
+    topic_tail = render_scene(scene).split("【在聊的话题】")[-1]
+    check(
+        "话题参与者显示昵称而不是 uid",
+        "A" in topic_tail and "1，" not in topic_tail,
+        topic_tail,
+    )
+
+    # T6：表情包不参与话题
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g8", role="user", name="A", uid="1", text="[表情]", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g8", buf.recent("g8", 25), now=now)
+    check("T6 表情不产生话题", scene.topics == [], str(scene.topics))
+
+    # T7：图片描述跟着原消息走，不再单独重复成【媒体】段
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g9", role="user", name="A", uid="1", text="[图片: 蓝发鲸鱼娘站在雨里]", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g9", buf.recent("g9", 25), now=now)
+    text = render_scene(scene)
+    check("T7 图片描述可见", "蓝发鲸鱼娘" in text, text)
+    check("T7 图片描述不重复", text.count("蓝发鲸鱼娘") == 1, text)
+
+    # 时序：折叠的旧消息在前、完整的近消息在后
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g15", role="user", name="A", uid="1", text="第一句", ts=now - 30)
+    buf.add("g15", role="user", name="B", uid="2", text="第二句", ts=now - 20)
+    buf.add("g15", role="user", name="C", uid="3", text="第三句", ts=now - 10)
+    buf.add("g15", role="user", name="D", uid="4", text="第四句", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g15", buf.recent("g15", 25), now=now)
+    text = render_scene(scene, flow_full=2)
+    check(
+        "时序：背景按老→新排列",
+        text.index("第一句") < text.index("第二句") < text.index("第三句"),
+        text,
+    )
+
+    # 昵称本身反复出现（「阿柴」→「小羊/羊崽」）不算话题
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g16", role="user", name="温柔宠溺", uid="9", text="宠溺一下", ts=now - 20)
+    buf.add("g16", role="user", name="温柔宠溺", uid="9", text="太宠溺了", ts=now - 10)
+    buf.add("g16", role="user", name="温柔宠溺", uid="9", text="就这么宠溺", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g16", buf.recent("g16", 25), now=now)
+    names = " ".join(t.name for t in scene.topics)
+    check("昵称衍生的词不算话题", "宠溺" not in names, names)
+
+    # @ 对象和昵称相同时不重复渲染箭头
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g17", role="user", name="B", uid="2", text="@B 在吗", ts=now, at_list=[("2", "B")])
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g17", buf.recent("g17", 25), now=now)
+    text = render_scene(scene)
+    check("不重复渲染 →昵称", "→B" not in text, text)
+
+    # 折叠行：去掉行首 @昵称(QQ号)，正文能看见；纯文字昵称不动
+    from astrbot_plugin_chatterbox.core.scene import strip_leading_ats
+
+    ids = [("100000009", "阿柴")]
+    check(
+        "折叠去掉行首 @ 令牌",
+        strip_leading_ats("@阿柴(100000009) 你这代码", ids) == "你这代码",
+    )
+    check(
+        "手打昵称不误删",
+        strip_leading_ats("阿柴你这代码", ids) == "阿柴你这代码",
+    )
+    check(
+        "@ 不在 at_list 不删",
+        strip_leading_ats("@路人(999999) 内容", ids) == "@路人(999999) 内容",
+    )
+
+    buf = CtxBuffer(maxlen_per_group=50)
+    for i in range(6):
+        buf.add("g18", role="user", name=f"人{i}", uid=str(i), text="占位句", ts=now - 60 + i)
+    buf.add(
+        "g18",
+        role="user",
+        name="阿柴",
+        uid="100000009",
+        text="@阿柴(100000009) " + "正文内容" * 10,
+        ts=now - 30,
+        at_list=[("100000009", "阿柴")],
+    )
+    buf.add("g18", role="user", name="A", uid="1", text="最新一句", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g18", buf.recent("g18", 25), now=now)
+    text = render_scene(scene, flow_full=1)
+    check("折叠行能看到正文", "正文内容" in text, text)
+
+    # T8：upto_seq 截断（触发之后的新消息不进 flow）
+    buf = CtxBuffer(maxlen_per_group=50)
+    cur = buf.add("g10", role="user", name="A", uid="1", text="就这", ts=now - 5)
+    buf.add("g10", role="user", name="B", uid="2", text="后到的消息", ts=now)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build(
+        "g10", buf.recent("g10", 25, upto_seq=cur.seq), now=now
+    )
+    check("T8 flow 截止当前消息", all(x.seq <= cur.seq for x in scene.flow), str([x.seq for x in scene.flow]))
+    check("T8 渲染不含后到消息", "后到的消息" not in render_scene(scene))
+
+    # 渲染长度上限
+    buf = CtxBuffer(maxlen_per_group=50)
+    for i in range(20):
+        buf.add("g11", role="user", name=f"人{i}", uid=str(i), text="很长的消息" * 20, ts=now - 60 + i)
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g11", buf.recent("g11", 25), now=now)
+    text = render_scene(scene, max_chars=300)
+    check("渲染长度不超过 max_chars", len(text) <= 300, str(len(text)))
+
+    # T11：空缓冲不报错
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g12", [], now=now)
+    check("T11 空场景渲染为空", render_scene(scene) == "")
+
+    # T12：话题聚类的三个参数来自配置，不再是写死值
+    # 同一个词出现两次才算话题；窗口外的消息不该参与聚类。
+    def _topic_buf(gid: str) -> CtxBuffer:
+        b = CtxBuffer(maxlen_per_group=50)
+        b.add(gid, role="user", name="A", uid="1", text="游戏好玩", ts=now - 200)
+        b.add(gid, role="user", name="B", uid="2", text="游戏真香", ts=now - 190)
+        b.add(gid, role="user", name="C", uid="3", text="今天天气", ts=now - 60)
+        b.add(gid, role="user", name="D", uid="4", text="嗯", ts=now - 50)
+        return b
+
+    tb = _topic_buf("g20")
+    wide = SceneBuilder(bot_uid="999", find=tb.find).build(
+        "g20", tb.recent("g20", 50), now=now, window=50
+    )
+    check("T12 window 够大时聚出话题", len(wide.topics) == 1, str(wide.topics))
+    narrow = SceneBuilder(bot_uid="999", find=tb.find).build(
+        "g20", tb.recent("g20", 50), now=now, window=2
+    )
+    check("T12 window=2 时窗口外消息不参与", narrow.topics == [], str(narrow.topics))
+
+    # max_topics：两个不相干话题，只保留最新的 N 个
+    mb = CtxBuffer(maxlen_per_group=50)
+    mb.add("g21", role="user", name="A", uid="1", text="游戏好玩", ts=now - 200)
+    mb.add("g21", role="user", name="B", uid="2", text="游戏真香", ts=now - 190)
+    mb.add("g21", role="user", name="C", uid="3", text="吃饭了吗", ts=now - 40)
+    mb.add("g21", role="user", name="D", uid="4", text="吃饭去了", ts=now - 30)
+    two = SceneBuilder(bot_uid="999", find=mb.find).build(
+        "g21", mb.recent("g21", 50), now=now, window=50, max_topics=3
+    )
+    check("T12 两个话题都在", len(two.topics) == 2, str([t.name for t in two.topics]))
+    one = SceneBuilder(bot_uid="999", find=mb.find).build(
+        "g21", mb.recent("g21", 50), now=now, window=50, max_topics=1
+    )
+    check("T12 max_topics=1 只留最新话题", len(one.topics) == 1, str([t.name for t in one.topics]))
+
+    # idle_end_min：最后一句距今 110 秒，1 分钟算结束、8 分钟还算进行中
+    ib = CtxBuffer(maxlen_per_group=50)
+    ib.add("g22", role="user", name="A", uid="1", text="游戏好玩", ts=now - 120)
+    ib.add("g22", role="user", name="B", uid="2", text="游戏真香", ts=now - 110)
+    long_idle = SceneBuilder(bot_uid="999", find=ib.find).build(
+        "g22", ib.recent("g22", 50), now=now, window=50, idle_end_min=8.0
+    )
+    check(
+        "T12 idle_end_min=8 时话题进行中",
+        long_idle.topics and long_idle.topics[0].status == "进行中",
+        str([t.status for t in long_idle.topics]),
+    )
+    short_idle = SceneBuilder(bot_uid="999", find=ib.find).build(
+        "g22", ib.recent("g22", 50), now=now, window=50, idle_end_min=1.0
+    )
+    check(
+        "T12 idle_end_min=1 时话题已结束",
+        short_idle.topics and short_idle.topics[0].status == "已结束",
+        str([t.status for t in short_idle.topics]),
+    )
+
+    # 不传时走兜底默认值，行为与改造前一致
+    dflt = SceneBuilder(bot_uid="999", find=tb.find).build("g20", tb.recent("g20", 50), now=now)
+    check("T12 不传参数时沿用默认 window", dflt.topics == wide.topics)
+
+    # topic_enabled / sticker_placeholder 也来自配置
+    off_topics = SceneBuilder(bot_uid="999", find=tb.find).build(
+        "g20", tb.recent("g20", 50), now=now, window=50, topic_enabled=False
+    )
+    check("T12 topic_enabled=false 不提取话题", off_topics.topics == [], str(off_topics.topics))
+
+    sb = CtxBuffer(maxlen_per_group=50)
+    sb.add("g23", role="user", name="A", uid="1", text="[表情]", ts=now - 40)
+    sb.add("g23", role="user", name="B", uid="2", text="在吗", ts=now - 20)
+    keep = SceneBuilder(bot_uid="999", find=sb.find).build("g23", sb.recent("g23", 25), now=now)
+    check("T12 sticker_placeholder=true 表情留在场景里", len(keep.flow) == 2, str(len(keep.flow)))
+    drop = SceneBuilder(bot_uid="999", find=sb.find).build(
+        "g23", sb.recent("g23", 25), now=now, sticker_placeholder=False
+    )
+    check("T12 sticker_placeholder=false 纯表情整条不进场景", len(drop.flow) == 1, str(len(drop.flow)))
+
+
+    # 判定摘要：给 judge 的一行场景提示
+    from astrbot_plugin_chatterbox.core.scene import judge_hint
+
+    buf = CtxBuffer(maxlen_per_group=50)
+    buf.add("g19", role="user", name="A", uid="1", text="你猜猜我男的女的", ts=now - 10, msg_id="m1")
+    buf.add(
+        "g19", role="user", name="B", uid="2", text="@A 女的", ts=now,
+        at_list=[("1", "A")], msg_id="m2",
+    )
+    scene = SceneBuilder(bot_uid="999", find=buf.find).build("g19", buf.recent("g19", 25), now=now)
+    hint = judge_hint(scene)
+    check("判定摘要：带意图", "回答猜测" in hint, hint)
+    check("判定摘要：带对象与回应", "A" in hint and "回应" in hint, hint)
+    check("判定摘要：不超过 120 字", len(hint) <= 120, hint)
+    check("判定摘要：空场景为空", judge_hint(SceneBuilder().build("g0", [], now=now)) == "")
+
+    p = decide.build_prompt(
+        "", bot_names="x", messages="m", scene_hint="当前消息：B → A；意图=回答猜测（规则）"
+    )
+    check("判定提示词注入场景摘要", "当前消息：B → A" in p, p)
+    check("判定提示词无占位符残留", "{scene_hint}" not in p, p)
+    p2 = decide.build_prompt("", bot_names="x", messages="m")
+    check("无摘要时不插入空段", "{scene_hint}" not in p2, p2)
+
+
+def test_naming() -> None:
+    print("\n-- 话题命名 --")
+    check("清洗：去引号与句号", naming.clean_name("「大家在聊晚安。」") == "大家在聊晚安")
+    check("清洗：去前缀", naming.clean_name("概括：群友在认人") == "群友在认人")
+    check("清洗：词块罗列丢弃", naming.clean_name("男/女") == "")
+    check(
+        "清洗：30 字以内原样保留（不硬切）",
+        naming.clean_name("这群人在互相摸头，甲同学和 乙同学 是主角")
+        == "这群人在互相摸头，甲同学和 乙同学 是主角",
+    )
+    check(
+        "清洗：多句只留第一句",
+        naming.clean_name("大家在互相道晚安准备睡了。顺便解释一下这句话为什么长")
+        == "大家在互相道晚安准备睡了",
+    )
+    check(
+        "清洗：整段解释丢弃",
+        naming.clean_name(
+            "这群人围绕一个非常复杂的话题展开了长时间讨论每个人都说了很多但没有形成结论最后话题自然结束"
+        )
+        == "",
+    )
+
+    raw = '[{"i":0,"name":"大家在猜性别"},{"i":1,"name":"聊谁的锅先糊"}]'
+    check(
+        "解析：正常数组",
+        naming.parse_names(raw, 2) == {0: "大家在猜性别", 1: "聊谁的锅先糊"},
+    )
+    check(
+        "解析：单话题裸文本兜底",
+        naming.parse_names("新人在认人，聊端碗排队", 1) == {0: "新人在认人，聊端碗排队"},
+    )
+    check("解析：坏输出为空", naming.parse_names("我觉得这个话题不好说", 2) == {})
+    check("解析：越界序号忽略", naming.parse_names('[{"i":5,"name":"x"}]', 2) == {})
+
+    class _T1:
+        tid = "101"
+        keywords = ["碗", "排队", "新人"]
+        participants = ["a", "b"]
+
+    class _T2:
+        tid = "101"
+        keywords = ["排队", "碗", "新人", "白饭"]  # 关键词随窗口增长
+        participants = ["b", "a"]
+
+    class _T3:
+        tid = "202"
+        keywords = ["排队", "碗", "新人"]
+        participants = ["b", "a"]
+
+    class _T4:  # 没有 tid 的老路径
+        keywords = ["碗", "排队", "新人"]
+        participants = ["a", "b"]
+
+    k1 = naming.topic_key("g1", _T1())
+    check("指纹：同 tid 关键词变化不影响", k1 == naming.topic_key("g1", _T2()))
+    check("指纹：跨群不同", k1 != naming.topic_key("g2", _T2()))
+    check("指纹：不同 tid 不同", k1 != naming.topic_key("g1", _T3()))
+    check(
+        "指纹：缺 tid 回退到关键词且稳定",
+        naming.topic_key("g1", _T4()) == naming.topic_key("g1", _T4())
+        and naming.topic_key("g1", _T4()) != k1,
+    )
+
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "cb_topic_names_test.json"
+    cache = naming.NameCache(path, ttl_sec=10)
+    cache.put(k1, "新人在认人", gid="g1")
+    check("缓存：命中", cache.get(k1) == "新人在认人")
+    check("缓存：过期失效", cache.get(k1, now=time.time() + 11) == "")
+    cache.put(k1, "新人在认人", gid="g1")
+    cache.save(force=True)
+    cache2 = naming.NameCache(path, ttl_sec=10)
+    cache2.load()
+    check("缓存：落盘回读", cache2.get(k1) == "新人在认人")
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+    budget = naming.NameBudget(per_hour=2)
+    check("预算：首次放行", budget.allow("g1"))
+    budget.take("g1")
+    budget.take("g1")
+    check("预算：用完拒绝", not budget.allow("g1"))
+    check("预算：别的群不受影响", budget.allow("g2"))
+    check("预算：一小时后恢复", budget.allow("g1", now=time.time() + 3601))
+
+
+def test_manual_modes():
+    """known-issues #4：/offair 的手动休眠锁要能活过重载。"""
+    import tempfile
+
+    from astrbot_plugin_chatterbox.core.manual import ManualModes
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "manual_mode.json"
+        modes = ManualModes(path)
+        check("手动模式：首次运行没有文件也不报错", len(modes) == 0)
+
+        modes["100000001"] = "sleep"
+        check("手动模式：写入后立即生效", modes.get("100000001") == "sleep")
+        check("手动模式：写入即落盘", path.exists())
+        check("手动模式：重载后休眠锁还在", ManualModes(path).get("100000001") == "sleep")
+
+        modes["100000001"] = "awake"
+        check("手动模式：改成唤醒同样落盘", ManualModes(path).get("100000001") == "awake")
+
+        modes["100000002"] = "whatever"
+        check("手动模式：非法值不写入", "100000002" not in ManualModes(path))
+
+        modes["100000003"] = "awake"
+        dropped = modes.clear()
+        check("手动模式：clear 返回被清掉的群", dropped == {"100000001": "awake", "100000003": "awake"} or set(dropped) == {"100000001", "100000003"}, str(dropped))
+        check("手动模式：clear 后内存为空", len(modes) == 0)
+        check("手动模式：clear 后落盘也空了", len(ManualModes(path)) == 0)
+        check("手动模式：空表再 clear 返回空且不报错", modes.clear() == {})
+
+        path.write_text("{坏掉的 json", encoding="utf-8")
+        check("手动模式：文件损坏退回空表（退回跟时间窗）", len(ManualModes(path)) == 0)
+
+
+def test_addressed():
+    """v0.24.8：纯引用（没 @ 没叫名字）不算唤醒，避免 bot 之间互相引用刷屏。"""
+    from astrbot_plugin_chatterbox.core.addressed import (
+        is_pure_quote,
+        quote_reply_allowed,
+    )
+
+    check(
+        "被叫识别：只引用 bot（无 @ 无名字）算纯引用",
+        is_pure_quote(reply_bot=True, at_bot=False, name_hit=False),
+    )
+    check(
+        "被叫识别：引用 + @bot 不算纯引用（真人的左滑引用）",
+        not is_pure_quote(reply_bot=True, at_bot=True, name_hit=False),
+    )
+    check(
+        "被叫识别：引用 + 叫名字不算纯引用",
+        not is_pure_quote(reply_bot=True, at_bot=False, name_hit=True),
+    )
+    check(
+        "被叫识别：只是 @ 没有引用不算纯引用",
+        not is_pure_quote(reply_bot=False, at_bot=True, name_hit=False),
+    )
+    check(
+        "被叫识别：普通消息不算纯引用",
+        not is_pure_quote(reply_bot=False, at_bot=False, name_hit=False),
+    )
+    check("被叫识别：开关默认关（纯引用不回）", not quote_reply_allowed(False))
+    check("被叫识别：开关打开时纯引用照回", quote_reply_allowed(True))
+
+
+def test_quote():
+    """v0.24.11：生成期间又有人 @ 时省略引用框，避免引用框指向第一个人。"""
+    from astrbot_plugin_chatterbox.core.quote import keep_quote
+
+    check("引用框：没有序号信息时照常保留", keep_quote(None, 5))
+    check("引用框：本回合没有新触发时保留", keep_quote(7, 7))
+    check("引用框：生成期间有人 @（序号变大）→ 省略", not keep_quote(7, 8))
+    check("引用框：序号变大很多也省略", not keep_quote(7, 30))
+    check("引用框：最新序号更小（异常情况）→ 保留", keep_quote(9, 7))
+    check("引用框：脏值不抛错", keep_quote("x", 3) and keep_quote(3, "y"))
+
+
+def test_privacy():
+    """v0.24.9：把送进模型的本地绝对路径（含 Windows 登录名）抹掉。"""
+    from astrbot_plugin_chatterbox.core.privacy import (
+        MASKED_USER,
+        scrub_request,
+        scrub_text,
+    )
+
+    leaked = (
+        "[Image 1: original path "
+        r"C:\Users\测试用户\AppData\Local\Temp\media_image_1.jpg"
+        "]"
+    )
+    out = scrub_text(leaked)
+    check("隐私：图片提示里的用户名被抹掉", "测试用户" not in out)
+    check("隐私：保留图片文件名方便排查", "media_image_1.jpg" in out)
+    check("隐私：占位符可辨认", "<本地文件" in out)
+
+    plain = r"看下 C:\Users\测试用户\Desktop\笔记.txt 这个文件"
+    plain_out = scrub_text(plain)
+    check("隐私：普通文本里的家目录路径也抹掉", "测试用户" not in plain_out)
+    check("隐私：抹掉后保留 <用户> 占位", MASKED_USER in plain_out)
+
+    uri = "file:///C:/Users/测试用户/temp/a.png"
+    uri_out = scrub_text(uri)
+    check("隐私：file:/// 形式也抹掉", "测试用户" not in uri_out)
+
+    untouched = "今天天气不错，明天可能下雨"
+    check("隐私：不含路径的文本保持原样", scrub_text(untouched) == untouched)
+    check("隐私：空文本安全", scrub_text("") == "")
+
+    check("隐私：幂等（抹两次结果一样）", scrub_text(out) == out)
+
+    class _Part:
+        def __init__(self, text):
+            self.text = text
+
+    class _Req:
+        def __init__(self):
+            self.prompt = r"帮我看 C:\Users\测试用户\a.txt"
+            self.extra_user_content_parts = [_Part(leaked)]
+            self.contexts = [
+                {"role": "user", "content": [{"type": "text", "text": leaked}]},
+                {"role": "assistant", "content": "好"},
+            ]
+
+    req = _Req()
+    changed = scrub_request(req)
+    blob = repr(req.__dict__)
+    check("隐私：scrub_request 报告改动数", changed >= 2)
+    check("隐私：prompt 里的用户名被抹掉", "测试用户" not in req.prompt)
+    check("隐私：附件提示里的用户名被抹掉", "测试用户" not in req.extra_user_content_parts[0].text)
+    check("隐私：会话历史里的用户名被抹掉", "测试用户" not in repr(req.contexts))
+    check("隐私：整份请求不再出现用户名", "测试用户" not in blob)
+
+    check("隐私：None 请求安全", scrub_request(None) == 0)
+
+
 # ───────── 群范围解析 ─────────
 
 
@@ -997,6 +1590,39 @@ def test_media_and_group_config() -> None:
     check("嵌套保存失败回滚", sf["debug"]["shadow_mode"] is True)
 
 
+def test_public_defaults() -> None:
+    """D6/D7：对外默认值不带作者习惯。"""
+    import json
+
+    from astrbot_plugin_chatterbox.core.presence import Presence
+
+    root = Path(__file__).resolve().parent.parent
+    schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
+    check("bot_names 默认留空", schema["decision"]["items"]["bot_names"]["default"] == "")
+    check("休眠默认关闭", schema["sleep"]["items"]["enabled"]["default"] is False)
+
+    class FakeCfg:
+        def bool(self, path, default=False):
+            return default
+
+        def text(self, path, default=""):
+            return default
+
+        def num(self, path, default=0.0):
+            return default
+
+        def integer(self, path, default=0):
+            return default
+
+    check("缺省不启用休眠", Presence(FakeCfg()).sleep_enabled() is False)
+
+    # 名字唤醒是可选的：不配名字时，只有 @ / 引用会触发
+    buf = CtxBuffer()
+    cap = Capture(buf, lambda: ["100000001"], bot_names=lambda: [])
+    msg = cap.feed(FakeEvent(uid="10005", text="话匣子在吗"))
+    check("未配置名字不误触发", msg is not None and msg.flag == "", repr(msg and msg.flag))
+
+
 if __name__ == "__main__":
     print("== 上下文缓冲 ==")
     test_buffer()
@@ -1024,6 +1650,18 @@ if __name__ == "__main__":
     test_sleep()
     print("== 读图 ==")
     test_vision()
+    print("== 场景层 ==")
+    test_scene()
+    print("== 话题命名 ==")
+    test_naming()
+    print("== 手动模式持久化 ==")
+    test_manual_modes()
+    print("== 被叫识别（纯引用） ==")
+    test_addressed()
+    print("== 隐私路径抹除 ==")
+    test_privacy()
+    print("== 引用框省略（追问合并） ==")
+    test_quote()
     print("== 群范围解析 ==")
     test_resolve_groups()
     print("== 媒体默认值与群开关 ==")

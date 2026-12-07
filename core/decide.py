@@ -45,6 +45,9 @@ DEFAULT_PROMPT = """你在一个群聊里，先按下面的通用规则判断，
 更早的上下文（最近 {history_count} 条，仅作背景）：
 {history_context}
 {trigger_hint}
+{scene_hint}
+请判断你是否会参与聊天。
+
 只输出一行：{output_spec}"""
 
 
@@ -86,6 +89,7 @@ def build_prompt(
     stack_size: int = 0,
     history_count: int = 0,
     hint: str = "",
+    scene_hint: str = "",
     require_reason: bool = True,
 ) -> str:
     spec = (
@@ -104,7 +108,8 @@ def build_prompt(
     text = text.replace("{output_spec}", spec)
     block = f"\n人格设定如下：\n{persona_mask}" if persona_mask else ""
     text = text.replace("{persona_block}", block)
-    return text.replace("{trigger_hint}", f"\n注意：{hint}\n" if hint else "")
+    text = text.replace("{trigger_hint}", f"\n注意：{hint}\n" if hint else "")
+    return text.replace("{scene_hint}", f"\n{scene_hint}\n" if scene_hint else "")
 
 
 async def _call(context, provider_id: str, prompt: str, timeout: float) -> tuple[str, int, str]:
@@ -141,6 +146,7 @@ async def judge(
     persona_name: str = "",
     persona_mask: str = "",
     hint: str = "",
+    scene_hint: str = "",
     recent: int = 8,
     require_reason: bool = True,
     timeout: float = 40.0,
@@ -157,6 +163,7 @@ async def judge(
         stack_size=len([x for x in current.splitlines() if x.strip()]),
         history_count=len([x for x in older.splitlines() if x.strip()]),
         hint=hint,
+        scene_hint=scene_hint,
         require_reason=require_reason,
     )
     raw, elapsed, err = await _call(context, provider_id, prompt, timeout)

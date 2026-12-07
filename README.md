@@ -4,8 +4,8 @@
 
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 QQ 群聊行为控制插件。通过状态机、独立模型判定与多级频控闸门，管理机器人在群聊中的发言时机与频率。
 
-- **当前版本**：`v0.20.0`（配置项与默认值以 `_conf_schema.json` 及本文档为准）
-- **验证状态**：已完成 U1 / U2 / U3 / U5（U5-5 第二群对照除外）/ U6 真机验收（AstrBot 4.29.4 + aiocqhttp，独立测试实例），含叫名字、影子模式、单群启停、判定链路与提示词解耦。**U4 媒体能力尚未真机验证**（需视觉/STT 模型，可能产生费用）。投入生产群前仍建议先在测试群灰度。
+- **当前版本**：`v0.24.11`（配置项与默认值以 `_conf_schema.json` 及本文档为准）
+- **验证状态**：`v0.20.0` 阶段已完成 U1 / U2 / U3 / U5（U5-5 第二群对照除外）/ U6 真机验收（AstrBot 4.29.4 + aiocqhttp，独立测试实例），含叫名字、影子模式、单群启停、判定链路与提示词解耦。**U4 媒体能力尚未真机验证**（需视觉/STT 模型，可能产生费用）。`v0.21.0`–`v0.24.11` 新增的场景理解、话题命名、手动模式持久化、纯引用拦截与路径脱敏由纯逻辑单测覆盖，尚未做独立真机验收。投入生产群前仍建议先在测试群灰度。
 
 ---
 
@@ -41,6 +41,8 @@ AstrBot 默认的群聊响应通常只有“仅唤醒时回复”或“全量响
   - **合并转发**：默认开启，调用平台 `get_forward_msg` 接口展开转发内容（默认最多 20 条 / 600 字，不消耗模型额度）。
   - **图片与语音**：默认关闭（避免产生未预期的视觉/STT 模型调用与费用）。开启后由后台队列串行转述为文本并注入上下文，结果按 URL/文件标识持久化缓存，不阻塞判定流程；支持自动识别并跳过商城/收藏表情包（记为 `[表情]`）。
 - **会话历史裁剪**：支持裁剪或清空 AstrBot 默认携带的长会话历史（`context.history_messages` 默认为 `0`），改由插件注入最近 N 条群聊记录（默认 30 条），降低活跃群聊的 Token 消耗。
+- **场景理解与话题命名**：本地规则层先判断「谁在跟谁说话」（引用 > @ > 上下文 A-B-A > 群聊）、意图（陈述 / 提问 / 回答事实 / 回答猜测 / 请求 / 调侃）与当前话题，输出一段场景摘要供判定参考；话题名默认取高频关键词，也可选配一个小模型把话题概括成人话（`scene.semantic_provider_id` 留空则不启用，不产生额外调用）。
+- **本地路径脱敏**：送进模型的请求在 `on_llm_request` 阶段统一抹掉 Windows 家目录里的登录名（`C:\Users\<名字>\…` → `C:\Users\<用户>\…`，图片提示里的绝对路径只保留文件名），避免模型把本机用户名念到群里。
 - **单群独立启停**：在 `groups` 配置管理范围后，可在可视化面板对单个群独立启用或停用，状态由本插件自行持久化。
 - **可视化管理面板**：内置 Web 面板，展示各群实时状态、闸门用量、最近 40 条判定流水、最近 20 条发言档案（支持查看触发时的上下文条数、已启用的长期记忆召回片段，以及按需复算知识库检索结果）。
 
@@ -100,16 +102,19 @@ git clone https://github.com/Minazuki26710/chatterbox.git
 
 ## 配置项概览
 
-完整参数定义与字段提示见 `_conf_schema.json`。除顶层开关（`enabled`、`groups`、`disabled_groups`）外，共分为 7 组：
+完整参数定义与字段提示见 `_conf_schema.json`。除顶层开关（`enabled`、`groups`、`disabled_groups`）外，共分为 10 组：
 
 | 分组 | 关键参数与默认值 | 说明 |
 |---|---|---|
 | **状态机 (`state`)** | `dive_tick_min=3.0`、`dive_min_new_msgs=5`、`active_tick_sec=30.0`、`active_ttl_min=30.0`、`extend_per_trigger_min=3.0`、`extend_cooldown_min=5.0`、`active_max_min=120.0`、`active_speak_gap_sec=25.0` | 控制潜水/活跃的判定节流间隔、活跃时长、续期步长、硬上限冷却及两次发言的最小时间间隔 |
-| **休眠时段 (`sleep`)** | `enabled=false`、`start="00:00"`、`end="08:00"`、`read_tick_min=30.0` | 按 AstrBot 服务器本地时间计算的定时休眠窗口（支持跨午夜）；休眠中消息仍写入缓冲，仅按间隔低频补充媒体转述 |
+| **休眠时段 (`sleep`)** | `enabled=false`、`start="00:00"`、`end="08:00"`、`read_tick_min=30.0`、`reply_when_addressed=false` | 按 AstrBot 服务器本地时间计算的定时休眠窗口（支持跨午夜）；休眠中消息仍写入缓冲，仅按间隔低频补充媒体转述。`reply_when_addressed=false` 时休眠期间连 `@` / 引用都不回 |
+| **被叫识别 (`addressed`)** | `reply_when_quote=false` | 是否把「纯引用」算作唤醒。默认关闭，避免机器人之间互相引用刷屏 |
 | **上下文注入 (`context`)** | `ctx_messages=30`、`history_messages=0`、`recent_split=8`、`read_images=false`、`read_voice=false`、`read_forward=true` | 控制群聊缓冲注入条数、会话历史保留条数，以及图片/语音/合并转发的转述开关、模型与缓存 TTL |
+| **场景理解 (`scene`)** | `enabled=true`、`shadow=true`、`window=25`、`max_chars=2000`、`flow_full=10`、`topic_enabled=true`、`topic_max=3`、`topic_idle_end_min=8.0`、`topic_semantic=true`、`semantic_provider_id=""`、`semantic_budget_per_hour=3`、`names_ttl_hours=6.0` | 控制场景摘要是否参与判定、注入长度、话题数量与结束判定、模型命名开关及每小时命名预算。`semantic_provider_id` 留空则只用关键词名 |
 | **决策 (`decision`)** | `judge_enabled=true`、`judge_in_active=true`、`speak_prob_active=0.35`、`bot_names=""`、`use_persona=true` | 控制判定开关、活跃态发言概率、判定模型 ID、唤醒昵称、判定专用人格及自定义提示词 |
 | **冷场主动开话题 (`probe`)** | `enabled=false`、`probe_idle_min=10.0`、`probe_prob=0.6`、`probe_wait_min=4.0`、`lines_per_hour=6` | 控制活跃态下静默多长时间尝试开启话题、观察窗口时长、冷却间隔及每小时总发言上限 |
 | **发言限流 (`gate`)** | `gate_window_sec=300`、`gate_max=3` | 滑动时间窗口内的最大发言条数（主动接话与被动回复共用配额，超额静默丢弃） |
+| **隐私 (`privacy`)** | `mask_local_paths=true` | 送进模型前抹掉本机路径里的 Windows 登录名 |
 | **调试 (`debug`)** | `shadow_mode=true`、`verbose_log=true`、`trace_max_items=100` | 控制主动发言影子模式、详细日志输出及发言档案最大保留条数 |
 
 > **调参提示**：默认参数偏向保守。发言闸门（`gate`）、活跃发言概率（`speak_prob_active`）与最小发言间隔（`active_speak_gap_sec`）共同约束发言频率，不建议同时大幅放宽多项阈值。
@@ -132,7 +137,7 @@ git clone https://github.com/Minazuki26710/chatterbox.git
 ## 开发与测试
 
 项目将纯业务逻辑与 AstrBot 框架适配层分离：
-- `core/`：配置解析与持久化（`config.py`）、指令识别（`commands.py`）、状态机（`presence.py`）、接话判定（`decide.py`）、上下文缓冲与渲染（`ctx.py`）、频控闸门（`gate.py`）、合并转发解析（`forward.py`）、分段切分（`segment.py`）、缓存（`cache.py`）与档案（`trace.py`），均不依赖 AstrBot 运行时。
+- `core/`：配置解析与持久化（`config.py`）、指令识别（`commands.py`）、状态机（`presence.py`）、接话判定（`decide.py`）、上下文缓冲与渲染（`ctx.py`）、频控闸门（`gate.py`）、合并转发解析（`forward.py`）、分段切分（`segment.py`）、缓存（`cache.py`）、档案（`trace.py`）、场景理解（`scene.py`）、话题命名（`naming.py`）、手动模式持久化（`manual.py`）、被叫识别（`addressed.py`）、引用框省略（`quote.py`）与路径脱敏（`privacy.py`），均不依赖 AstrBot 运行时。
 - `modules/`：消息捕获（`capture.py`）、人格读取（`persona.py`）、视觉转述（`vision.py`）与消息发送（`speak.py`）。
 
 运行单元测试（仅依赖 Python 标准库，无需启动 AstrBot 或安装 `pytest`）：
@@ -141,16 +146,18 @@ git clone https://github.com/Minazuki26710/chatterbox.git
 python tests/test_core.py
 ```
 
-当前共包含 284 项纯逻辑断言测试。`main.py` 中的事件钩子与平台交互链路需在 AstrBot 环境中通过真机测试验证。
+当前共包含 426 项纯逻辑断言测试。`main.py` 中的事件钩子与平台交互链路需在 AstrBot 环境中通过真机测试验证。
+
+CI（`.github/workflows/ci.yml`）在 Python 3.10 与 3.12 上依次执行语法检查、单元测试、`_conf_schema.json` 解析，以及对所有被 git 跟踪文件的个人环境信息扫描（真实群号、本机路径、实例 ID 等，命中即失败）。
 
 ---
 
 ## 已知限制
 
-- **状态未持久化**：群状态机（活跃剩余时间、冷却时间戳、闸门计数、上下文环形缓冲）保存在内存中，插件重载或进程重启后所有群重置为潜水态。**保存插件配置会触发热重载，同样会清零状态**，调参期间请预期活跃态被重置。
+- **状态未持久化**：群状态机（活跃剩余时间、冷却时间戳、闸门计数、上下文环形缓冲）保存在内存中，插件重载或进程重启后所有群重置为潜水态。**保存插件配置会触发热重载，同样会清零状态**，调参期间请预期活跃态被重置。手动模式（`/onair` `/lurk` `/offair`）与话题命名缓存已落盘，不受重载影响。
 - **判定节流有静默期**：同一群在节流间隔内（潜水默认 3 分钟、活跃默认 30 秒）不会重复判定；日志会按群限频输出一条「判定节流」说明，如果机器人暂时不接话，先确认是否处在这个间隔内。
 - **探话内容重复度**：当群聊长时间静默、近期上下文固定不变时，多次触发冷场开话题可能生成相近的内容。
-- **自身发言对判定的影响**：近期上下文中包含机器人自身的历史回复，部分轻量判定模型可能倾向于判定“刚刚发过言”而连续输出 `SKIP`。
+- **自身发言仍会进入判定上下文**：机器人自己的历史回复会以 `我[自己说过]` 前缀出现在判定上下文里（便于模型区分谁说的），但轻量判定模型仍可能据此倾向于连续输出 `SKIP`；遇到机器人长时间不接话时，可优先换一个判定模型观察。
 - **语言支持**：面板界面、日志输出、管理员指令回显及内置提示词目前仅提供中文。
 
 ---

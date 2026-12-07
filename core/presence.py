@@ -278,11 +278,23 @@ MANUAL_SLEEP = "sleep"
 MANUAL_AWAKE = "awake"
 
 
+def entering_sleep_window(prev_in_window: bool | None, now_in_window: bool) -> bool:
+    """这一刻是否「刚刚进入」休眠窗口。
+
+    手动 awake 只在当前这段窗口有效：一旦跨进下一段休眠窗口就作废，全体回到
+    时间窗（用户 2026-12-01 要求：不管之前发过什么指令，进入休眠窗口都得睡）。
+    `prev_in_window is None` 表示插件刚启动——这时不清，否则热重载会把刚恢复的
+    手动设定又抹掉。
+    """
+    return prev_in_window is False and now_in_window is True
+
+
 def should_sleep(manual: str, in_window: bool) -> bool:
     """这个群现在算不算休眠。手动模式优先于时间窗。
 
     - 手动 /offair 过 → 一直睡，直到手动切换（用户要求「必须我手动切换才能退出」）
     - 手动 /onair 或 /lurk 过 → 一直醒着，时间窗不再生效
+      （但进入下一段休眠窗口时会被 `entering_sleep_window()` 清掉）
     - 没手动过 → 跟时间窗走
     """
     if manual == MANUAL_SLEEP:

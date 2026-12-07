@@ -107,6 +107,15 @@
 </div>
 <div class="card" id="trace-detail" style="margin-top:10px;display:none"></div>
 
+<h2>场景（最近 20 次构建）· 点一行看注入了什么</h2>
+<div class="card" style="padding:0">
+  <table>
+    <thead><tr><th style="width:70px">时间</th><th style="width:96px">群</th><th style="width:64px">触发</th><th style="width:56px">字数</th><th style="width:60px">耗时</th><th style="width:84px">话题来源</th><th>话题</th></tr></thead>
+    <tbody id="scenes"><tr><td colspan="7" class="empty">还没有场景记录</td></tr></tbody>
+  </table>
+</div>
+<div class="card" id="scene-detail" style="margin-top:10px;display:none"></div>
+
 <h2>当前参数</h2>
 <div class="card"><div class="kv" id="cfg"></div></div>
 
@@ -116,6 +125,7 @@
 (function () {
   var api = null;
   var state = null;
+  var sceneItems = [];
   var $ = function (id) { return document.getElementById(id); };
 
   function stateLabel(s) { return s === "active" ? "活跃" : s === "probing" ? "探话中" : s === "sleep" ? "休眠" : "潜水"; }
@@ -268,7 +278,7 @@
         '<span class="pill ' + (g.disabled ? "sleep" : g.state) + '">' +
         (g.disabled ? "已停用" : stateLabel(g.state)) + "</span></div>" +
         '<div class="meta">' + (g.disabled ? "不在看群 · 被 @/引用的正常回复不受影响" :
-          g.state === "probing" ? "等接话 " + fmtDur(g.remaining_sec) : g.state === "active" ? "剩 " + fmtDur(g.remaining_sec) : g.state === "sleep" ? "休眠中 · @/引用照回（不激活）" : "等待被叫到") +
+          g.state === "probing" ? "等接话 " + fmtDur(g.remaining_sec) : g.state === "active" ? "剩 " + fmtDur(g.remaining_sec) : g.state === "sleep" ? (d.sleep_reply ? "休眠中 · @/引用照回（不激活）" : "休眠中 · @/引用不回") : "等待被叫到") +
         " · 缓冲 " + g.buffer + " 条</div>" +
         '<div class="meta">闸门 ' + g.gate_used + "/" + d.gate_max + "</div>" +
         '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
@@ -306,10 +316,69 @@
       "<div><span>活跃态判定：</span>" + (c.judge_in_active ? "先过模型" : "直接按概率（不调模型）") + "</div>" +
       "<div><span>会话历史：</span>" + (c.history_messages > 0 ? "保留最近 " + c.history_messages + " 条" : "不注入（只靠群聊上下文和你已启用的其他能力）") + "</div>" +
       "<div><span>休眠：</span>" + (c.sleep_enabled ? "开" : "关") + " · " + (c.sleep_window || "") +
-      " · 每 " + (c.sleep_read_min || 30) + " 分钟读群 · 被 @/引用照回（不激活）</div>" +
+      " · 每 " + (c.sleep_read_min || 30) + " 分钟读群 · @/引用不回</div>" +
       "<div><span>闸门：</span>" + d.gate_max + " 条 / " + d.gate_window + " 秒</div>";
 
     renderTraces(d);
+  }
+
+  function sceneDetail(it) {
+    var topics = (it.topics || []).map(function (t, i) {
+      return "<div>" + (i + 1) + ". " + esc(t && t.name) +
+        ' <span class="meta">' + (t && t.source === "semantic" ? "模型命名" : "关键词") +
+        " · 命中 " + ((t && t.hits) || 0) + " · " + esc((t && t.status) || "") +
+        (t && t.who ? " · " + esc(t.who) : "") + "</span></div>";
+    }).join("");
+    var head = fmtTime(it.ts) + " · 群 " + esc(it.gid) + " · " + triggerLabel(it.cue) +
+      " · 意图 " + esc(it.intent || "?") + " · " + (it.chars || 0) + " 字 · " + (it.elapsed_ms || 0) + "ms" +
+      (it.shadow ? " · 影子模式" : "");
+    return '<div class="meta">' + head + "</div>" +
+      (topics ? '<div style="margin:8px 0">' + topics + "</div>" : "") +
+      '<div class="mono" style="white-space:pre-wrap;line-height:1.5">' + nl2br(esc(it.rendered || "")) + "</div>";
+  }
+
+  function renderScenes(items) {
+    sceneItems = items || [];
+    var tb = $("scenes");
+    tb.innerHTML = "";
+    if (!sceneItems.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="empty">还没有场景记录。群里有人说话并触发注入后就会出现。</td></tr>';
+      return;
+    }
+    sceneItems.slice().reverse().forEach(function (it) {
+      var sem = 0, kw = 0;
+      (it.topics || []).forEach(function (t) { if (t && t.source === "semantic") sem++; else kw++; });
+      var names = (it.topics || []).map(function (t) { return (t && t.name) || ""; }).filter(Boolean).slice(0, 2).join(" / ");
+      var tr = document.createElement("tr");
+      tr.setAttribute("data-ts", String(it.ts));
+      tr.innerHTML = "<td class='mono'>" + fmtTime(it.ts) + "</td>" +
+        "<td class='mono'>" + esc(it.gid) + "</td>" +
+        "<td>" + triggerLabel(it.cue) + "</td>" +
+        "<td class='mono'>" + (it.chars || 0) + "</td>" +
+        "<td class='mono'>" + (it.elapsed_ms || 0) + "ms</td>" +
+        "<td>" + (sem ? '<span class="badge on">模型 ' + sem + "</span> " : "") + (kw ? '<span class="badge">词 ' + kw + "</span>" : "") + "</td>" +
+        "<td>" + esc(names) + "</td>";
+      tb.appendChild(tr);
+    });
+  }
+
+  async function loadScenes() {
+    try {
+      var r = await api.apiPost("action", { m: "scene", limit: 20 });
+      var outer = r && r.data ? r.data : r;
+      var d = (outer && outer.data) || outer;
+      renderScenes((d && d.items) || []);
+    } catch (e) {
+      // 场景只是辅助视图，读失败不打断主面板
+    }
+  }
+
+  function showScene(ts) {
+    var it = sceneItems.filter(function (x) { return String(x.ts) === String(ts); })[0];
+    var box = $("scene-detail");
+    if (!it) { box.style.display = "none"; return; }
+    box.innerHTML = sceneDetail(it);
+    box.style.display = "block";
   }
 
   async function load() {
@@ -383,9 +452,16 @@
       if (!tr) return;
       showTrace(parseFloat(tr.getAttribute("data-ts")), false);
     });
+    $("scenes").addEventListener("click", function (ev) {
+      var tr = ev.target.closest("tr[data-ts]");
+      if (!tr) return;
+      showScene(tr.getAttribute("data-ts"));
+    });
 
     await load();
+    await loadScenes();
     setInterval(load, 5000);
+    setInterval(loadScenes, 15000);
   }
 
   window.addEventListener("load", start);

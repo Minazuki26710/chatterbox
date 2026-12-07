@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""话匣子（astrbot_plugin_chatterbox）—— M2：状态机 + 闸门 + 主动发言。
+"""话匣子（astrbot_plugin_chatterbox）—— 让机器人在群里像真人。
 
-本阶段做的事：
+本插件做的事：
 1. 捕获群消息（私聊永不触碰），维护每群上下文缓冲与水位线
-2. 每群独立状态机：潜水 / 活跃（被 @ 进活跃、到期回落、带续期与硬顶）
-3. 被 @ / 提到名字：过闸门 → 走 AstrBot 管线回复 → 引用那条消息；超出配额静默丢弃
+2. 每群独立状态机：潜水 / 活跃 / 休眠 / 探话（被 @ 进活跃、到期回落、带续期与硬顶）
+3. 被 @ / 引用 / 提到名字：过闸门 → 走 AstrBot 管线回复 → 引用那条消息；超出配额静默丢弃
 4. 潜水 / 活跃按各自节奏判定，REPLY 则主动接一句（活跃态先掷概率）
 5. shadow_mode=true 时判定照跑但不主动发言；被 @ / 引用的回复仍正常走 AstrBot 管线
+6. 场景理解：本地规则层拼出「谁在跟谁说话、聊什么」，可选用小模型把话题概括成人话名
+7. 按需读取图片 / 语音 / 合并转发，只读当前窗口里出现的媒体
+8. 送进模型前把本机绝对路径里的登录名抹掉
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import shutil
 import time
 from pathlib import Path
@@ -25,6 +29,7 @@ from astrbot.api.star import Context, Star
 from astrbot.core.agent.message import TextPart
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
+from .core.addressed import is_pure_quote, quote_reply_allowed
 from .core.cache import JsonCache, make_key
 from .core.commands import is_plugin_command
 from .core.config import (
@@ -54,7 +59,18 @@ from .core.decide import (
 )
 from .core.forward import parse_forward
 from .core.gate import Gate, gap_blocks
-from .core.presence import MANUAL_AWAKE, MANUAL_SLEEP, Presence, should_sleep
+from .core.manual import ManualModes
+from .core.naming import NameBudget, NameCache, build_prompt, parse_names, topic_key
+from .core.presence import (
+    MANUAL_AWAKE,
+    MANUAL_SLEEP,
+    Presence,
+    entering_sleep_window,
+    should_sleep,
+)
+from .core.privacy import install_image_label_scrub, scrub_request
+from .core.quote import keep_quote
+from .core.scene import SceneBuilder, SceneLog, judge_hint, render_scene
 from .core.segment import has_separator, plan_segments
 from .core.trace import Trace, TraceStore, extract_memories
 from .modules.capture import Capture, forward_ids, image_segments
@@ -63,9 +79,10 @@ from .modules.speak import insert_quote, send_text, split_plain_segments
 from .modules.vision import caption
 
 PLUGIN_NAME = "astrbot_plugin_chatterbox"
-VERSION = "0.20.0"
+VERSION = "0.24.11"
 
-TAG = "[话匣子]"
+TAG = "[话匣子]"            # 日志前缀
+REPLY_TAG = "[Chatterbox]"  # 群里回复指令时的前缀（用户可见）
 EXTRA_BLOCKED = "chatterbox_gated"
 EXTRA_QUOTE = "chatterbox_quote"
 EXTRA_PROACTIVE = "chatterbox_proactive"  # 这条回复是「主动接话」发出的
@@ -88,7 +105,13 @@ class ChatterboxPlugin(Star):
         self._ticks = 0
         self._last_beat = 0.0
         # 手动模式（v0.19.0）：/offair 存 sleep，/onair 与 /lurk 存 awake；空 = 跟时间窗
-        self._manual_mode: dict[str, str] = {}
+        # v0.24.4 起落盘（known-issues #4），重载/重启不再解掉 /offair 的休眠锁。
+        self._manual_mode: dict[str, str] = ManualModes(
+            self.data_dir / "manual_mode.json", log=logger
+        )
+        # v0.24.6：上一次 tick 时「是否在休眠窗口」。False -> True 的那一刻清空手动设定，
+        # 保证每次进入休眠窗口，全体都按时间窗睡（None = 刚启动，不清）。
+        self._win_state: bool | None = None
         self._sleep_read_at: dict[str, float] = {}  # 群号 -> 上次休眠读群时间
         # 媒体模型缺失的一次性告警（D3）：只刷屏一次，之后安静降级为占位符
         self._warned_no_vision_provider = OnceFlag()
@@ -97,7 +120,7 @@ class ChatterboxPlugin(Star):
         self._warned_no_judge_provider = OnceFlag()
         self._warned_bad_judge_provider = OnceFlag()
 
-        self.buf = CtxBuffer(maxlen_per_group=120)
+        self.buf = CtxBuffer(maxlen_per_group=150)
         self.capture = Capture(
             self.buf, self.target_groups, self_id="", bot_names=self._bot_name_list
         )
@@ -121,6 +144,20 @@ class ChatterboxPlugin(Star):
         )
         self._pending_trace: dict[str, Trace] = {}  # umo -> 待归档的发言档案
         self._pending_verdict: dict[str, tuple[bool, str, float]] = {}  # 群号 -> (yes, 理由, 时间)
+        # 场景层（M1）：规则层零成本构建；shadow 时只记录不注入
+        self.scenes = SceneBuilder(bot_names=self._bot_name_list, find=self.buf.find)
+        self.scene_log = SceneLog(self.data_dir / "scene.json", max_items=20)
+        # 话题命名：缓存落盘、预算在内存；命名失败只影响名字新旧，不影响回复。
+        self.names = NameCache(
+            self.data_dir / "topic_names.json",
+            ttl_sec=self.cfg.num("scene.names_ttl_hours", 6.0) * 3600,
+        )
+        self.names.load()
+        self.name_budget = NameBudget(
+            per_hour=self.cfg.integer("scene.semantic_budget_per_hour", 3)
+        )
+        self._naming_keys: set[str] = set()  # 正在命名的话题指纹，防重复
+        self._name_tasks: set[asyncio.Task] = set()
         self._last_persona: dict[str, str] = {}  # 群号 -> 最近一次用的人格名
         self.presence = Presence(self.cfg)
         self.gate = Gate(self.cfg)
@@ -148,6 +185,9 @@ class ChatterboxPlugin(Star):
     async def initialize(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._alive = True
+        if self.cfg.bool("privacy.mask_local_paths", True):
+            status = install_image_label_scrub(logger)
+            logger.info(f"{TAG} 本地路径脱敏：{status}")
         self._task = asyncio.create_task(self._tick_loop(), name="chatterbox_tick")
         self._caption_q = asyncio.Queue()
         self._caption_task = asyncio.create_task(
@@ -160,7 +200,7 @@ class ChatterboxPlugin(Star):
                 "请在插件配置 groups 里填写要管理的群号（建议先只填一个测试群）。"
             )
         logger.info(
-            f"{TAG} v{VERSION} 已加载（M2 · 主动发言影子={self.cfg.bool('debug.shadow_mode', True)}）· "
+            f"{TAG} v{VERSION} 已加载（主动发言影子={self.cfg.bool('debug.shadow_mode', True)}）· "
             f"管理群 {len(groups)} 个：{','.join(groups) if groups else '(空)'}"
         )
         judge_pid = self.cfg.text("decision.judge_provider_id", "").strip()
@@ -207,6 +247,8 @@ class ChatterboxPlugin(Star):
             self.vision_cache.save()
             self.voice_cache.save()
             self.forward_cache.save()
+            self.scene_log.save()
+            self.names.save(force=True)
         except Exception:  # noqa: BLE001
             pass
         logger.info(f"{TAG} 已停止（心跳 {self._ticks} 次，判定 {self._judged_total} 次）")
@@ -261,9 +303,42 @@ class ChatterboxPlugin(Star):
             self._bots[gid] = bot
         self._enqueue_captions(gid, msg)
 
-        # 休眠时段：消息照收（缓冲不丢），被 @ / 引用 / 叫名字 仍正常回复，
-        # 但绝不进入活跃（不进 30 分钟窗口、不判定、不主动发言）。
+        # ── 纯引用（v0.24.8）──
+        # AstrBot 的唤醒检查把「引用了 bot 的消息」也算成唤醒（waking_check/stage.py:158），
+        # 和真的 @ 分不开；别的 bot 引用一下就会被当 @ 处理，两边来回引用就刷屏。
+        # 这里按消息组件判断：只引用了 bot、既没 @ 也没叫名字 → 默认不判定、不回复、不进活跃。
+        # 只进缓冲，所以上下文里仍看得到这条引用。
+        if is_pure_quote(
+            reply_bot=msg.reply_bot,
+            at_bot=msg.at_bot,
+            name_hit="提到名字" in (msg.flag or ""),
+        ):
+            if not quote_reply_allowed(
+                self.cfg.bool("addressed.reply_when_quote", False)
+            ):
+                event.set_extra(EXTRA_BLOCKED, True)  # 掐断管线的自动回复
+                logger.info(
+                    f"{TAG} 被引用但不回（addressed.reply_when_quote=false）"
+                    f" 群={gid} 引用者={msg.name}"
+                )
+                return
+            logger.info(f"{TAG} 被引用且允许回复 群={gid} 引用者={msg.name}")
+
+        # 休眠时段：消息照收（缓冲不丢），但默认 @ / 引用 / 叫名字 也不回。
+        # 想恢复"照回不激活"的老行为，把 sleep.reply_when_addressed 打开即可。
         sleeping = self._sleeping_now(gid)
+        if sleeping and not self.cfg.bool("sleep.reply_when_addressed", False):
+            addressed = (
+                bool(getattr(event, "is_at_or_wake_command", False))
+                or "叫我" in (msg.flag or "")
+                or "提到名字" in (msg.flag or "")
+                or (msg.reply_to or "") == "bot"
+            )
+            if addressed:
+                self.presence.enter_sleep(gid)
+                event.set_extra(EXTRA_BLOCKED, True)  # 让 LLM 请求阶段直接掐断，核心的 @/引用自动回复也拦住
+                logger.info(f"{TAG} 休眠中收到 @/引用/叫名字 群={gid}：按配置不回")
+                return
         try:
             if event.is_at_or_wake_command:
                 # 管线会回（@、@全体、引用 bot 都算唤醒），这里只负责
@@ -316,6 +391,10 @@ class ChatterboxPlugin(Star):
         rt["last_activity_at"] = now
         # 序号 +1：正在生成的主动接话一看到这个变化，就会把自己丢掉
         rt["trigger_seq"] = int(rt.get("trigger_seq", 0)) + 1
+        # v0.24.11：把本回合的序号钉在这条 event 上。发送前如果发现群里的序号已经
+        # 更大，说明核心把后来的 @ 合并进了本回合（follow-up steering），此时引用框
+        # 会指向本回合第一条消息、正文却在回答后一个人，所以那种情况不插引用。
+        event.set_extra(EXTRA_TRIGGER_SEQ, rt["trigger_seq"])
         quote_id = str(getattr(event.message_obj, "message_id", "") or "")
         event.set_extra(EXTRA_QUOTE, quote_id)
         logger.info(
@@ -323,6 +402,24 @@ class ChatterboxPlugin(Star):
             f"剩余活跃={self.presence.remaining_sec(gid, now)}s 引用={quote_id or '无'}"
         )
         return True
+
+    @filter.on_llm_request(priority=9500)
+    async def mask_local_paths(self, event: AstrMessageEvent, req=None):
+        """把送进模型的本地绝对路径（`C:\\Users\\<登录名>\\...`）抹掉。
+
+        AstrBot 核心给每张图配一条 `[Image 1: original path C:\\Users\\<登录名>\\...]`
+        （`astrbot/core/utils/image_input.py:183`），文件附件同理带 `path`；这条文本会
+        原样进请求、进会话历史，模型能从中读出本机登录名。
+        这里只改送出去的那份文本，不动磁盘文件，也不改本体，开关可关。
+        """
+        try:
+            if req is None or not self.cfg.bool("privacy.mask_local_paths", True):
+                return
+            n = scrub_request(req)
+            if n:
+                logger.debug(f"{TAG} 已抹掉本地路径 {n} 处（privacy.mask_local_paths）")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{TAG} 抹除本地路径失败：{exc!r}")
 
     @filter.on_llm_request(priority=9000)
     async def block_when_gated(self, event: AstrMessageEvent, _req=None):
@@ -352,15 +449,20 @@ class ChatterboxPlugin(Star):
             # 先裁掉 AstrBot 自带的会话历史：这个群能堆到几百条，整段发出去既贵
             # 又稀释注意力。群聊上下文改由 <group_context> + 长期记忆 + 知识库承担。
             self._trim_history(req, gid)
-            recent = self.buf.recent(gid, self.cfg.integer("context.ctx_messages", 30))
+            scene_on = self.cfg.bool("scene.enabled", True)
+            cue_msg = self._cue_msg(event, gid)
+            limit = (
+                self.cfg.integer("scene.window", 25)
+                if scene_on
+                else self.cfg.integer("context.ctx_messages", 30)
+            )
+            recent = self.buf.recent(
+                gid, limit, upto_seq=cue_msg.seq if cue_msg is not None else None
+            )
             if not recent:
                 return
             await self._ensure_captions(gid, recent)
-            block = render(
-                recent,
-                recent=self.cfg.integer("context.recent_split", 8),
-                max_chars=4000,
-            )
+            block = self._render_context(event, gid, recent, scene_on=scene_on)
             if not block:
                 return
             req.extra_user_content_parts.append(
@@ -392,6 +494,171 @@ class ChatterboxPlugin(Star):
                 )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{TAG} 裁剪会话历史失败：{exc!r}")
+
+    def _cue_msg(self, event: AstrMessageEvent, gid: str):
+        """触发这次请求的那条群消息（用于把场景截断到它为止，T8）。"""
+        mid = str(
+            getattr(getattr(event, "message_obj", None), "message_id", "") or ""
+        ).strip()
+        return self.buf.find(gid, mid) if mid else None
+
+    def _render_context(self, event: AstrMessageEvent, gid: str, recent, *, scene_on: bool) -> str:
+        """渲染 `<group_context>` 正文：场景层开启时用规则版，否则走旧渲染。"""
+        if not scene_on:
+            return render(
+                recent,
+                recent=self.cfg.integer("context.recent_split", 8),
+                max_chars=4000,
+            )
+
+        proactive = bool(event.get_extra(EXTRA_PROACTIVE))
+        shadow = self.cfg.bool("scene.shadow", True)
+        bot_uid = str(
+            getattr(event, "get_self_id", lambda: "")() or self.capture.self_id or ""
+        )
+        scene = self.scenes.build(
+            gid,
+            recent,
+            cue="proactive" if proactive else "",
+            proactive=proactive,
+            shadow=shadow,
+            bot_uid=bot_uid,
+            **self._scene_args(),
+        )
+        self._apply_topic_names(gid, scene)
+        block = render_scene(
+            scene,
+            max_chars=self.cfg.integer("scene.max_chars", 2000),
+            flow_full=self.cfg.integer("scene.flow_full", 10),
+        )
+        self._schedule_topic_names(gid, scene, block)
+        # shadow 期把「旧渲染」一起存下来：面板/离线对比时可以逐字比较两种注入，
+        # 既不用真的切换，也不用复制一份插件（复制会双份判定、双份回复）。
+        legacy = ""
+        if shadow:
+            legacy = render(
+                recent,
+                recent=self.cfg.integer("context.recent_split", 8),
+                max_chars=4000,
+            )
+        if block:
+            self.scene_log.add(
+                {
+                    "ts": time.time(),
+                    "gid": gid,
+                    "cue": scene.cue,
+                    "intent": scene.intent,
+                    "pair": list(scene.reply_pair) if scene.reply_pair else None,
+                    "topics": [
+                        {
+                            "name": t.name,
+                            "source": t.name_source,
+                            "tid": t.tid,
+                            "status": t.status,
+                            "hits": t.hits,
+                            "who": [
+                                m.name
+                                for m in scene.flow
+                                if m.uid and m.uid in t.participants
+                            ][:3],
+                        }
+                        for t in scene.topics
+                    ],
+                    "chars": len(block),
+                    "legacy_chars": len(legacy),
+                    "elapsed_ms": scene.elapsed_ms,
+                    "semantic": scene.semantic,
+                    "degraded": scene.degraded,
+                    "shadow": shadow,
+                    "rendered": block[:4000],
+                    "legacy": legacy[:4000],
+                }
+            )
+            emit = (
+                logger.info
+                if self.cfg.bool("debug.verbose_log", True)
+                else logger.debug
+            )
+            emit(
+                f"{TAG} 场景 群={gid} cue={scene.cue} 条数={len(recent)} "
+                f"字数={len(block)} 意图={scene.intent} shadow={shadow}"
+            )
+        return legacy or block
+
+    def _apply_topic_names(self, gid: str, scene) -> None:
+        """给规则层的话题套上缓存里的人话名；没有缓存就先用关键词顶住。"""
+        if not self.cfg.bool("scene.topic_semantic", True):
+            return
+        try:
+            for t in scene.topics:
+                name = self.names.get(topic_key(gid, t))
+                if name:
+                    t.name = name
+                    t.name_source = "semantic"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{TAG} 套用话题名失败：{exc!r}")
+
+    def _schedule_topic_names(self, gid: str, scene, block: str) -> None:
+        """后台给还没有人话名的话题起名。绝不在注入路径上等模型。"""
+        if not self.cfg.bool("scene.topic_semantic", True) or not block:
+            return
+        # 没配命名模型就直接走关键词，别白白消耗预算和 pending 名额
+        if not self.cfg.text("scene.semantic_provider_id", "").strip():
+            return
+        todo = [
+            t
+            for t in scene.topics
+            if t.name_source != "semantic" and getattr(t, "hits", 0) >= 2
+        ]
+        if not todo or not self.name_budget.allow(gid):
+            return
+        pending = [(t, topic_key(gid, t)) for t in todo]
+        pending = [(t, k) for t, k in pending if k not in self._naming_keys]
+        if not pending:
+            return
+        self.name_budget.take(gid)
+        self._naming_keys.update(k for _, k in pending)
+        task = asyncio.create_task(self._name_topics(gid, block, pending))
+        self._name_tasks.add(task)
+        task.add_done_callback(self._name_tasks.discard)
+
+    async def _name_topics(self, gid: str, block: str, pending) -> None:
+        """让命名模型把关键词变成一句话。失败一律静默降级回关键词。"""
+        pid = self.cfg.text("scene.semantic_provider_id", "").strip()
+        if not pid:
+            return
+        try:
+            provider = self.context.get_provider_by_id(pid) if pid else None
+            if provider is None:
+                logger.warning(f"{TAG} 话题命名跳过：模型 {pid} 不存在")
+                return
+            prompt = build_prompt(block, [t for t, _ in pending])
+            started = time.time()
+            resp = await asyncio.wait_for(
+                self.context.llm_generate(chat_provider_id=pid, prompt=prompt),
+                timeout=max(3.0, self.cfg.num("scene.semantic_timeout_sec", 8.0)),
+            )
+            raw = getattr(resp, "completion_text", "") or ""
+            names = parse_names(raw, len(pending))
+            for i, (topic, key) in enumerate(pending):
+                name = names.get(i)
+                if name:
+                    topic.name = name
+                    topic.name_source = "semantic"
+                    self.names.put(key, name, gid=gid)
+            self.names.save()
+            got = " | ".join(names[i] for i in sorted(names)) or "（无）"
+            logger.info(
+                f"{TAG} 话题命名 群={gid} 耗时={int((time.time() - started) * 1000)}ms 结果={got}"
+            )
+            if not names:
+                logger.info(f"{TAG} 话题命名未采纳 群={gid} 原始输出={raw[:200]!r}")
+        except asyncio.TimeoutError:
+            logger.info(f"{TAG} 话题命名超时 群={gid}，继续用关键词")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{TAG} 话题命名失败：{exc!r}")
+        finally:
+            self._naming_keys.difference_update(k for _, k in pending)
 
     @filter.on_llm_request(priority=-1000)
     async def snapshot_trace(self, event: AstrMessageEvent, req=None):
@@ -450,14 +717,25 @@ class ChatterboxPlugin(Star):
     async def add_quote(self, event: AstrMessageEvent):
         """发送前的最后一道关：
 
-        1. 主动接话在生成期间如果又被人 @ 了，这条就丢掉（否则两条回复会绞在一起）；
-        2. 记下「马上要说完了」的时间，让下一次判定至少等 gap 秒。
+        1. 模型用 send_message_to_user 工具发过同一句话时，丢弃这次的重复回复；
+        2. 主动接话在生成期间如果又被人 @ 了，这条就丢掉（否则两条回复会绞在一起）；
+        3. 记下「马上要说完了」的时间，让下一次判定至少等 gap 秒。
         """
         try:
             gid = str(event.get_group_id() or "").strip()
             if not gid:
                 return
             rt = self._rt_of(gid)
+
+            rt["last_activity_at"] = time.time()
+            rt["last_judge_at"] = time.time()
+
+            result = event.get_result()
+            if self._tool_already_sent(event, result):
+                if result and getattr(result, "chain", None):
+                    result.chain.clear()
+                logger.info(f"{TAG} 工具已发过同一条，丢弃重复回复 群={gid}")
+                return
 
             if event.get_extra(EXTRA_PROACTIVE):
                 started_seq = event.get_extra(EXTRA_TRIGGER_SEQ)
@@ -470,20 +748,55 @@ class ChatterboxPlugin(Star):
                     )
                     return
 
-            # 回复即将发出（分段发送从这里开始），从现在算「刚说过话」
-            rt["last_activity_at"] = time.time()
-            rt["last_judge_at"] = time.time()
-
             self._ensure_segments(event, gid)
 
             quote_id = event.get_extra(EXTRA_QUOTE)
             if not quote_id:
+                return
+            # v0.24.11：生成期间又有别人 @ 了同一个群 → 核心把两条并成一个回合，
+            # 这条回复实际回答的是后一个问题，引用框却还挂着第一条，会指错人。
+            if not keep_quote(event.get_extra(EXTRA_TRIGGER_SEQ), rt.get("trigger_seq", 0)):
+                logger.info(
+                    f"{TAG} 引用已省略（生成期间群里有更新的触发并入本回合） 群={gid}"
+                )
                 return
             result = event.get_result()
             if result and insert_quote(result, quote_id):
                 logger.debug(f"{TAG} 已插入引用 {quote_id}")
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{TAG} 发送前处理异常：{exc!r}")
+
+    @staticmethod
+    def _tool_already_sent(event: AstrMessageEvent, result) -> bool:
+        """模型调 send_message_to_user 时消息已经真发过一次了。
+
+        AstrBot 自己的去重（respond/stage.py）要求「工具发出的纯文本」与最终回复
+        完全相等，mention 组件、转义反斜杠都会让两者不相等，于是同一条发两遍。
+        这里做宽松归一化后比较：只要互相包含就认为是同一条。
+        """
+        try:
+            if not getattr(event, "_has_send_oper", False):
+                return False
+            sent = event.get_extra("_send_message_to_user_current_session_plain_texts") or []
+            if not sent or result is None:
+                return False
+            current = (result.get_plain_text() or "").strip()
+            if not current:
+                return False
+
+            def norm(text: str) -> str:
+                return re.sub(r"[\s\\@（）()：:，,。.！!？?~～]+", "", str(text or ""))
+
+            cur = norm(current)
+            if not cur:
+                return False
+            for item in sent:
+                other = norm(item)
+                if other and (cur == other or cur in other or other in cur):
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
 
     def _ensure_segments(self, event: AstrMessageEvent, gid: str) -> None:
         """兜底分段：AstrBot 判定「这不是模型结果」时不会按分段词拆，这里补一刀。
@@ -610,6 +923,7 @@ class ChatterboxPlugin(Star):
                 name=self.cfg.text("decision.bot_names", ""),
                 uid=str(event.get_self_id() or "bot"),
                 text=text,
+                is_bot=True,
             )
             # 管线刚回过话：把水位线推到自己这条、并记下「刚说过话」。
             # 不推水位线 -> 下个 tick 会把这条回复当新消息再判一次，追着自己接话。
@@ -638,6 +952,17 @@ class ChatterboxPlugin(Star):
                     break
                 self._ticks += 1
                 now = time.time()
+                # 每次跨进休眠窗口的瞬间，手动 awake/sleep 一律作废（v0.24.6）：
+                # 用户口径是「不管之前发过什么指令，进入休眠窗口都要睡」。
+                in_win = self.presence.in_sleep_window(now)
+                if entering_sleep_window(self._win_state, in_win):
+                    dropped = self._manual_mode.clear()
+                    if dropped:
+                        logger.info(
+                            f"{TAG} 进入休眠窗口 {self.presence.sleep_window_text()}，"
+                            f"清空 {len(dropped)} 个群的手动设定，全部按时间窗休眠"
+                        )
+                self._win_state = in_win
                 for gid in self.target_groups():
                     if self._sleeping_now(gid):
                         if self.presence.enter_sleep(gid):
@@ -753,6 +1078,16 @@ class ChatterboxPlugin(Star):
         raw = self.cfg.text("decision.bot_names", "")
         return [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()]
 
+    def _scene_args(self) -> dict:
+        """话题聚类与场景构建的参数，每次构建都现读配置，面板上改完立刻生效。"""
+        return {
+            "window": self.cfg.integer("scene.window", 25),
+            "max_topics": self.cfg.integer("scene.topic_max", 3),
+            "idle_end_min": self.cfg.num("scene.topic_idle_end_min", 8.0),
+            "topic_enabled": self.cfg.bool("scene.topic_enabled", True),
+            "sticker_placeholder": self.cfg.bool("scene.sticker_placeholder", True),
+        }
+
     def _provider_exists(self, pid: str) -> bool:
         """模型 ID 是否真的还在（用户可能删了模型或改了名）。
 
@@ -852,6 +1187,11 @@ class ChatterboxPlugin(Star):
             "captions_pending": (self._caption_q.qsize() if self._caption_q else 0),
             "captions_dropped": self._caption_dropped,
             "traces": len(self.traces.items),
+            "scene": {
+                "enabled": self.cfg.bool("scene.enabled", True),
+                "shadow": self.cfg.bool("scene.shadow", True),
+                "items": len(self.scene_log.items),
+            },
             "trace_items": [
                 {
                     "ts": t.ts,
@@ -886,6 +1226,7 @@ class ChatterboxPlugin(Star):
                 "sleep_enabled": self.cfg.bool("sleep.enabled", False),
                 "sleep_window": self.presence.sleep_window_text(),
                 "sleep_read_min": self.cfg.num("sleep.read_tick_min", 30.0),
+                "sleep_reply": self.cfg.bool("sleep.reply_when_addressed", False),
             },
             "groups": groups,
             "log": list(reversed(self._verdict_log[-40:])),
@@ -900,6 +1241,20 @@ class ChatterboxPlugin(Star):
         body = await request.json({})
         body = body if isinstance(body, dict) else {}
         mode = str(body.get("m") or "")
+
+        if mode == "scene":
+            gid = str(body.get("gid") or "").strip()
+            try:
+                limit = int(body.get("limit") or 5)
+            except (TypeError, ValueError):
+                limit = 5
+            return {
+                "status": "ok",
+                "data": {
+                    "items": self.scene_log.recent(limit, gid),
+                    "total": len(self.scene_log.items),
+                },
+            }
 
         if mode == "shadow":
             want = bool(body.get("enabled"))
@@ -1027,6 +1382,37 @@ class ChatterboxPlugin(Star):
             logger.info(f"{TAG} 试读图 provider={pid} 结果={text[:60] or '(空)'}")
             return {"status": "ok", "data": {"text": text, "cached": False, "provider": pid}}
 
+        if mode == "ctx":
+            # 只读诊断（M0）：看缓冲里最近 N 条消息及新字段 at_list / reply_to / msg_id
+            gid = str(body.get("gid") or "").strip()
+            if not gid:
+                return {"status": "error", "message": "缺少 gid"}
+            try:
+                limit = max(1, min(50, int(body.get("limit") or 10)))
+            except Exception:  # noqa: BLE001
+                limit = 10
+            rows = []
+            for m in self.buf.recent(gid, limit):
+                rows.append(
+                    {
+                        "seq": m.seq,
+                        "ts": m.ts,
+                        "role": m.role,
+                        "name": m.name,
+                        "uid": m.uid,
+                        "text": (m.text or "")[:120],
+                        "flag": m.flag,
+                        "msg_id": m.msg_id,
+                        "at_list": [{"uid": u, "name": n} for u, n in m.at_list],
+                        "reply_to": m.reply_to,
+                        "is_bot": m.is_bot,
+                    }
+                )
+            return {
+                "status": "ok",
+                "data": {"gid": gid, "count": len(rows), "messages": rows},
+            }
+
         if mode == "trace":
             # 取一条发言档案的详情；kb=true 时用当时的提问实时复算知识库
             try:
@@ -1057,9 +1443,16 @@ class ChatterboxPlugin(Star):
             }
             if body.get("kb") and rec.kb_names and rec.prompt:
                 try:
-                    from astrbot.core.tools.knowledge_base_tools import (
-                        retrieve_knowledge_base,
-                    )
+                    # AstrBot 4.30 起知识库工具挪进了 astr_agent_runtime，4.29.x 还在
+                    # astrbot.core.tools。两条路径都试，否则面板「实时复算」必炸。
+                    try:
+                        from astrbot.core.astr_agent_runtime.tools.knowledge_base_tools import (
+                            retrieve_knowledge_base,
+                        )
+                    except ModuleNotFoundError:  # AstrBot <= 4.29.x
+                        from astrbot.core.tools.knowledge_base_tools import (
+                            retrieve_knowledge_base,
+                        )
 
                     data["kb_text"] = (
                         await retrieve_knowledge_base(
@@ -1276,6 +1669,23 @@ class ChatterboxPlugin(Star):
                 return None
             recent = self.buf.recent(gid, self.cfg.integer("context.ctx_messages", 30))
             await self._ensure_captions(gid, recent)
+            hint_scene = ""
+            try:
+                if self.cfg.bool("scene.enabled", True):
+                    s = self.scenes.build(
+                        gid,
+                        recent,
+                        bot_uid=str(
+                            getattr(event, "get_self_id", lambda: "")()
+                            or self.capture.self_id
+                            or ""
+                        ),
+                        **self._scene_args(),
+                    )
+                    self._apply_topic_names(gid, s)
+                    hint_scene = judge_hint(s)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"{TAG} 判定场景摘要失败：{exc!r}")
             umo = str(getattr(event, "unified_msg_origin", "") or "") or self.capture.origin.get(
                 gid, ""
             )
@@ -1307,6 +1717,7 @@ class ChatterboxPlugin(Star):
                     persona_name=persona_name,
                     persona_mask=persona_mask,
                     hint=hint,
+                    scene_hint=hint_scene,
                     recent=self.cfg.integer("context.recent_split", 8),
                     require_reason=self.cfg.bool("decision.require_reason", True),
                     timeout=40.0,
@@ -1322,6 +1733,7 @@ class ChatterboxPlugin(Star):
                 f"结论={'REPLY' if verdict.yes else 'SKIP'} "
                 f"理由={verdict.reason} 耗时={verdict.elapsed_ms}ms "
                 f"模型={provider or '(未调用)'} 影子={shadow} "
+                f"摘要={'有' if hint_scene else '无'} "
                 f"人设={persona_name or '无'}({len(persona_mask)}字)"
                 + ("（输出解析异常）" if verdict.unparsed else "")
             )
@@ -1535,6 +1947,7 @@ class ChatterboxPlugin(Star):
                 name=self.cfg.text("decision.bot_names", ""),
                 uid="bot",
                 text=text,
+                is_bot=True,
             )
             logger.info(
                 f"{TAG} 冷场开话题 群={gid} 观察 {wait_min:.0f} 分钟 "
@@ -2083,9 +2496,9 @@ class ChatterboxPlugin(Star):
         """取当前群号；不合法/不受管返回空 gid + 提示语。"""
         gid = str(event.get_group_id() or "").strip()
         if not gid:
-            return "", f"{TAG} 这条指令要在群里发"
+            return "", f"{REPLY_TAG} 这条指令要在群里发"
         if gid not in set(self.target_groups()):
-            return "", f"{TAG} 群 {gid} 不在话匣子管理范围"
+            return "", f"{REPLY_TAG} 群 {gid} 不在话匣子管理范围"
         return gid, ""
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -2109,7 +2522,7 @@ class ChatterboxPlugin(Star):
             state = f"活跃，剩 {self._fmt_left(self.presence.remaining_sec(gid, now))}"
         else:
             state = "潜水"
-        yield event.plain_result(f"{TAG} 群 {gid}\n心跳：{self._ticks} 次\n状态：{state}")
+        yield event.plain_result(f"{REPLY_TAG} 群 {gid}\n心跳：{self._ticks} 次\n状态：{state}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("onair")
@@ -2131,7 +2544,7 @@ class ChatterboxPlugin(Star):
             "capped": "已到活跃硬顶，不再加时",
         }[action]
         logger.info(f"{TAG} 指令 onair 群={gid} 动作={action} 剩余={left}s")
-        yield event.plain_result(f"{TAG} 群 {gid} {tip}，剩 {self._fmt_left(left)}")
+        yield event.plain_result(f"{REPLY_TAG} 群 {gid} {tip}，剩 {self._fmt_left(left)}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("lurk")
@@ -2149,7 +2562,7 @@ class ChatterboxPlugin(Star):
         cd = max(0, int(self.presence.get(gid).cooldown_until - now))
         logger.info(f"{TAG} 指令 lurk 群={gid} 冷却={cd}s")
         yield event.plain_result(
-            f"{TAG} 群 {gid} 已回到潜水（被 @/引用照回；{self._fmt_left(cd)} 内不再进活跃）"
+            f"{REPLY_TAG} 群 {gid} 已回到潜水（被 @/引用照回；{self._fmt_left(cd)} 内不再进活跃）"
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -2164,6 +2577,6 @@ class ChatterboxPlugin(Star):
         self.presence.enter_sleep(gid)
         logger.info(f"{TAG} 指令 offair 群={gid} 手动锁休眠")
         yield event.plain_result(
-            f"{TAG} 群 {gid} 已进入休眠：不判定、不主动说话、被 @ 照回；"
+            f"{REPLY_TAG} 群 {gid} 已进入休眠：不判定、不主动说话、@/引用也不回；"
             "时间窗不会自动解除，发 /onair 或 /lurk 才退出"
         )
